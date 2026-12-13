@@ -1,0 +1,20 @@
+[package]
+name = "hostnavik-combined"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "HostNavik: experimental local Rust browser core, no Chromium goal, early staging"
+[dependencies]
+brotli-decompressor = { version = "6.4", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1"
+[dev-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# Sirf test me haath-bana sealed profile banane ke liye (import guard
+# saboot) — jar field private hone ke baad poison cookie push karke
+# seal karne ka raasta hi nahi bacha, isliye asal key-holder snapshot
+# jaisa blob test khud banata hai.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
