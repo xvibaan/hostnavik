@@ -1431,7 +1431,24 @@ const STEMS: &[&str] = &[
     "text", "html", "cut", "cropped", "clipped", "shortened",
     "cancelled", "canceled", "disconnected", "unreachable",
     "unavailable", "closed", "died", "wrong", "went", "session",
-    "unexpectedly", "suddenly", "just",
+    "unexpectedly", "suddenly", "just", "renderer", "tab", "tabs",
+    "froze", "frozen", "stuck", "halted", "panicked", "vanished",
+    "unresponsive", "missing", "blank", "reset", "abandoned",
+    "elided", "dropped", "trimmed", "entry", "entries",
+    "allowance", "depleted", "breached", "drained", "saturated",
+    "overflowed", "offline", "asleep", "silent", "absent",
+    "empty", "exploded", "disappeared", "refused", "omitted",
+    "purged", "removed", "discarded", "erased", "deleted",
+    "wiped", "incomplete", "follows", "short", "ages", "forever",
+    "duration", "response", "reply", "answer", "signal",
+    "heartbeat", "alive", "awake", "working", "loaded",
+    "completed", "finished", "saved", "succeeded", "resolved",
+    "cleared", "delivered", "arrived", "fired", "responded",
+    "returned", "connected", "recovered", "restored", "rendered",
+    "executed", "success", "successfully", "healthy", "online",
+    "ready", "done", "good", "fine", "normal", "welcome",
+    "hello", "thanks", "please", "morning", "visitors", "photo",
+    "user", "cat", "lunch",
 ];
 
 fn segment_token(token: &str) -> Option<Vec<String>> {
@@ -1487,13 +1504,42 @@ fn segment_token(token: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Plural ek-roop aakaar se (fix14, supervisor mirror).
+fn singular(w: &str) -> String {
+    if w.len() > 4 && w.ends_with("ies") {
+        return format!("{}y", &w[..w.len() - 3]);
+    }
+    if w.len() > 4
+        && ["ses", "xes", "zes", "ches", "shes"]
+            .iter()
+            .any(|s| w.ends_with(s))
+    {
+        return w[..w.len() - 2].to_string();
+    }
+    if w.len() > 3 && w.ends_with('s')
+        && !w.ends_with("ss") && !w.ends_with("us")
+        && !w.ends_with("is")
+    {
+        return w[..w.len() - 1].to_string();
+    }
+    w.to_string()
+}
+
 fn expand_words(words: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for w in words {
         if STEMS.contains(w) || w.len() < 5 {
             out.push((*w).to_string());
         } else if let Some(seg) = segment_token(w) {
-            out.extend(seg);
+            // Fix14: morphology predicate anjaan-tukda
+            // segmentation se na toote (supervisor mirror).
+            if predicate_class(w).is_some()
+                && !seg.iter().all(|piece| STEMS.contains(&piece.as_str()))
+            {
+                out.push((*w).to_string());
+            } else {
+                out.extend(seg);
+            }
         } else {
             out.push((*w).to_string());
         }
@@ -1506,10 +1552,10 @@ fn key_tokens(key: &str) -> (Vec<String>, Vec<String>) {
     let norm = norm_words(key);
     let parts: Vec<&str> = norm.split_whitespace().collect();
     let raw = expand_words(&parts);
-    let singular = raw
+    let sing = raw
         .iter()
         .map(|t| {
-            match t.as_str() {
+            let mapped = match t.as_str() {
                 "errors" => "error", "failures" => "failure",
                 "exceptions" => "exception", "rejections" => "rejection",
                 "timers" => "timer", "callbacks" => "callback",
@@ -1524,11 +1570,11 @@ fn key_tokens(key: &str) -> (Vec<String>, Vec<String>) {
                 "requests" => "request", "attempts" => "attempt",
                 "responses" => "response", "results" => "result",
                 other => other,
-            }
-            .to_string()
+            };
+            singular(mapped)
         })
         .collect();
-    (raw, singular)
+    (raw, sing)
 }
 
 /// OOM arth-grammar (supervisor mirror): resource x failure, ya
@@ -1617,13 +1663,279 @@ fn is_oom_text(s: &str) -> bool {
     is_oom_words(&words)
 }
 
-/// Marker arth-grammar (supervisor mirror): <=7 shabd, saare band
-/// filler-varg me, core concept maujood.
+/// Fix14 structural arth-grammar (supervisor mirror): predicate
+/// pehchan morphology se (-ed/-en/-ing/-less, un-/in- + adj-suffix,
+/// irregular past/state band varg), polarity negation se ulta
+/// (negated bad saaf, negated good/anjaan saboot, affirmed good
+/// saaf), plural aakaar se ek-roop. Anjaan predicate structural
+/// dava me fail-closed hai; page content scan context me chhootta
+/// hai, ye grammar sirf structural/marker/status par hai.
+const BAD_PRED: &[&str] = &[
+    "error", "failure", "exception", "rejection", "failed",
+    "failing", "crashed", "crash", "denied", "aborted", "fatal",
+    "uncaught", "unhandled", "killed", "terminated", "hung",
+    "hang", "stalled", "stall", "timeout", "overflow", "broken",
+    "unhealthy", "fault", "issue", "problem", "rejected",
+    "errored", "died", "cancelled", "canceled", "disconnected",
+    "unreachable", "unavailable", "closed", "expired", "wrong",
+    "froze", "frozen", "stuck", "dead", "gone", "lost", "broke",
+    "shut", "cut", "reset", "asleep", "offline", "down", "blank",
+    "empty", "absent", "silent", "missing", "defunct", "inert",
+    "kaput", "zombie", "truncation", "truncated", "refused",
+    "vanished", "disappeared", "exploded", "halted", "panicked",
+    "abandoned", "elided", "dropped", "trimmed", "omitted",
+    "purged", "removed", "discarded", "shortened", "clipped",
+    "cropped", "erased", "deleted", "wiped", "exceeded",
+    "breached", "exhausted", "depleted", "drained", "saturated",
+    "overflowed", "missed",
+];
+const GOOD_PRED: &[&str] = &[
+    "loaded", "completed", "finished", "saved", "succeeded",
+    "success", "successful", "resolved", "cleared", "settled",
+    "done", "ready", "healthy", "online", "live", "alive",
+    "awake", "working", "passed", "pass", "recovered", "restored",
+    "connected", "delivered", "arrived", "fired", "responded",
+    "answered", "returned", "rendered", "executed", "ran",
+    "present", "visible", "shown", "available", "responsive",
+    "load", "fire", "resolve", "settle", "clear", "complete",
+    "finish", "respond", "answer", "return", "arrive", "deliver",
+    "connect", "recover", "save", "render", "execute", "run",
+    "start", "began", "begun", "opened", "established", "ok",
+    "good", "fine", "normal", "idle", "clean", "free",
+];
+const PENDING_PRED: &[&str] = &[
+    "pending", "unsettled", "unresolved", "outstanding",
+    "awaiting", "deferred", "waiting", "queued", "running",
+    "loading", "incomplete", "unfinished", "busy", "processing",
+    "progress", "spinning", "hanging",
+];
+const RUNNER_SUBJECT: &[&str] = &[
+    "script", "callback", "async", "timer", "listener", "worker",
+    "page", "js", "runtime", "execution", "promise", "operation",
+    "task", "job", "request", "response", "snapshot", "dom",
+    "process", "run", "load", "navigation", "render", "rendering",
+    "connection", "work", "session", "renderer", "tab", "browser",
+    "engine", "thread", "socket", "client", "server", "host",
+    "guest", "sandbox", "isolate", "context", "frame", "window",
+    "document", "element", "node", "queue", "pipeline", "handler",
+    "output", "log", "entry", "record", "item", "row", "line",
+    "message", "event", "content", "payload", "detail", "info",
+    "history", "result", "data", "body", "text", "html", "code",
+    "input",
+];
+const DATA_SUBJECT: &[&str] = &[
+    "log", "output", "snapshot", "dom", "data", "result",
+    "response", "body", "text", "html", "page", "entry", "record",
+    "item", "row", "line", "message", "event", "content",
+    "payload", "detail", "info", "history", "queue", "error",
+    "callback",
+];
+
+fn predicate_class(w: &str) -> Option<&'static str> {
+    if BAD_PRED.contains(&w) {
+        return Some("bad");
+    }
+    if GOOD_PRED.contains(&w) {
+        return Some("good");
+    }
+    if PENDING_PRED.contains(&w) {
+        return Some("pending");
+    }
+    if matches!(
+        w,
+        "occurred" | "happened" | "went" | "took" | "became"
+            | "become" | "seems" | "seemed" | "looks" | "looked"
+            | "welcome" | "hello" | "hi" | "thanks" | "thank"
+            | "please" | "bye" | "goodbye" | "morning"
+            | "afternoon" | "evening" | "visitor"
+    ) {
+        return None;
+    }
+    if matches!(
+        w,
+        "frozen" | "broken" | "hidden" | "forgotten" | "stolen"
+            | "fallen" | "swollen" | "beaten" | "driven" | "shaken"
+            | "written" | "taken" | "given" | "shown" | "drawn"
+            | "grown" | "known" | "thrown" | "worn" | "torn" | "born"
+    ) {
+        return Some("unknown");
+    }
+    if w.len() >= 5 && w.ends_with("ed") && !w.ends_with("eed")
+        && !matches!(w, "indeed" | "hundred" | "sacred" | "kindred")
+    {
+        return Some("unknown");
+    }
+    if w.len() >= 6 && w.ends_with("ing")
+        && !matches!(
+            w,
+            "string" | "during" | "morning" | "evening" | "ceiling"
+                | "king" | "thing" | "spring"
+        )
+    {
+        return Some("unknown");
+    }
+    if w.len() >= 6 && w.ends_with("less")
+        && !matches!(w, "unless" | "nevertheless")
+    {
+        return Some("bad");
+    }
+    for pre in ["un", "in", "im", "ir", "non"] {
+        if w.starts_with(pre) && w.len() >= pre.len() + 4
+            && ["ive", "able", "ible", "ed", "en", "ing", "ous"]
+                .iter()
+                .any(|s| w.ends_with(s))
+        {
+            return Some("bad");
+        }
+    }
+    None
+}
+
+fn assertion_label(
+    words: &[String],
+    classes: &[&str],
+) -> (&'static str, &'static str) {
+    let has = |w: &str| words.iter().any(|x| x == w);
+    if ["killed", "terminated", "dead", "died"].iter().any(|w| has(w)) {
+        ("killed", "killed")
+    } else if ["hang", "hung", "stalled", "stall", "froze",
+               "frozen", "spinning", "stuck"]
+        .iter()
+        .any(|w| has(w))
+    {
+        ("hang", "callback-timeout")
+    } else if has("timeout") || has("timed") {
+        ("timeout", "timeout")
+    } else if !classes.is_empty()
+        && classes.iter().all(|c| *c == "pending")
+    {
+        ("error", "unsettled-async")
+    } else {
+        ("error", "callback-error")
+    }
+}
+
+/// Chhota structural haalat-dava polarity se (supervisor mirror).
+fn assertion_verdict(
+    words: &[String],
+    bare: bool,
+) -> Option<(&'static str, &'static str)> {
+    if words.is_empty() || words.len() > 6 {
+        return None;
+    }
+    if words.len() == 1 && !bare {
+        return None;
+    }
+    let neg_idx: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            matches!(w.as_str(), "no" | "not" | "never" | "without"
+                     | "none" | "non")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let free_neg = words.iter().any(|w| w == "free" || w == "less");
+    let negated = |i: usize, cls: &str| -> bool {
+        neg_idx.iter().any(|j| *j < i)
+            || (free_neg && matches!(cls, "bad" | "pending"))
+    };
+    let preds: Vec<(usize, &str, &'static str)> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| {
+            predicate_class(w).map(|c| (i, w.as_str(), c))
+        })
+        .collect();
+    let greeting = words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "welcome" | "hello" | "hi" | "thanks" | "thank"
+                | "please" | "bye" | "goodbye" | "morning"
+                | "afternoon" | "evening" | "visitor"
+        )
+    });
+    if greeting
+        && !preds.iter().any(|(i, _, c)| {
+            matches!(*c, "bad" | "pending") && !negated(*i, c)
+        })
+        && !preds
+            .iter()
+            .any(|(i, _, c)| *c == "good" && negated(*i, c))
+    {
+        return None;
+    }
+    // Absence: no/without + ummeed-noun.
+    for j in &neg_idx {
+        if matches!(words[*j].as_str(), "no" | "without" | "none")
+            && words[*j + 1..(*j + 3).min(words.len())]
+                .iter()
+                .any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "response" | "reply" | "answer" | "result"
+                            | "output" | "data" | "signal"
+                            | "heartbeat" | "connection" | "access"
+                            | "permission" | "entry" | "record"
+                    )
+                })
+        {
+            return Some(("error", "callback-error"));
+        }
+    }
+    let success_guard =
+        words.iter().any(|w| w == "successfully" || w == "success");
+    let mut classes: Vec<&'static str> = Vec::new();
+    for (i, w, cls) in &preds {
+        let neg = negated(*i, cls);
+        match (*cls, neg) {
+            ("bad" | "pending", false) => {
+                if words.len() == 1
+                    && matches!(
+                        *w,
+                        "loading" | "waiting" | "running"
+                            | "processing" | "busy" | "hanging"
+                            | "spinning"
+                    )
+                {
+                    continue;
+                }
+                classes.push(cls);
+            }
+            ("good", true) => classes.push(cls),
+            ("unknown", true) => {
+                if words.len() >= 2 {
+                    classes.push(cls);
+                }
+            }
+            ("unknown", false) => {
+                if success_guard {
+                    continue;
+                }
+                if words.len() == 1 && w.ends_with("ing") {
+                    continue;
+                }
+                classes.push(cls);
+            }
+            _ => {}
+        }
+    }
+    if classes.is_empty() {
+        None
+    } else {
+        Some(assertion_label(words, &classes))
+    }
+}
+
+/// Marker arth-grammar (fix14 structural, supervisor mirror).
 fn marker_verdict(text: &str) -> Option<(&'static str, &'static str)> {
     let norm = norm_words(text);
     let parts: Vec<&str> = norm.split_whitespace().collect();
-    let words = expand_words(&parts);
-    if words.is_empty() || words.len() > 7 {
+    let words: Vec<String> = expand_words(&parts)
+        .iter()
+        .map(|w| singular(w))
+        .collect();
+    if words.is_empty() || words.len() > 8 {
         return None;
     }
     let has = |w: &str| words.iter().any(|x| x == w);
@@ -1637,74 +1949,145 @@ fn marker_verdict(text: &str) -> Option<(&'static str, &'static str)> {
             return Some(("killed", "signal"));
         }
     }
-    const FILLER: &[&str] = &[
-        "was", "is", "has", "been", "be", "got", "were", "are", "the",
-        "a", "an", "of", "for", "after", "before", "during", "while",
-        "at", "in", "on", "to", "script", "code", "input", "payload",
-        "output", "log", "callback", "snapshot", "execution", "async",
-        "timer", "listener", "worker", "page", "task", "job",
-        "operation", "run", "process", "stack", "call", "timeout",
-        "timed", "time", "out", "deadline", "exceeded", "exceed",
-        "exceeds", "reached", "hit", "expired", "elapsed", "passed",
-        "hang", "hung", "stalled", "stall", "error", "failure",
-        "failed", "occurred", "limit", "cap", "size", "length", "too",
-        "big", "large", "huge", "long", "oversized", "overlong",
-        "maximum", "max", "allowed", "full", "overflow", "waiting",
-        "response", "request", "requests", "took", "load", "loading",
-        "wall", "clock", "missed", "truncated", "truncation", "dom",
-        "data", "result", "body", "text", "html", "navigation",
-        "render", "rendering", "connection", "cut", "cropped",
-        "clipped", "shortened", "off",
-    ];
-    if !words.iter().all(|w| FILLER.contains(&w.as_str())) {
-        return None;
-    }
-    let pair = |a: &str, b: &str| {
-        words.windows(2).any(|w| w[0] == a && w[1] == b)
+    let neg_idx: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            matches!(w.as_str(), "no" | "not" | "never" | "without"
+                     | "none" | "non")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let affirmed = |word: &str| -> bool {
+        words.iter().enumerate().any(|(i, w)| {
+            w == word && !neg_idx.iter().any(|j| *j < i)
+        })
     };
-    if has("stack") && (has("overflow") || has("exceeded")) {
-        return Some(("error", "stack-overflow"));
-    }
-    // Fix13 jad: truncated/truncation concept kahin bhi ho to ok
-    // nahi; negation shabd filler me nahi, "not truncated" benign.
-    if has("truncated") || has("truncation")
-        || (["cut", "cropped", "clipped", "shortened"].iter().any(|w| has(w))
-            && ["log", "output", "snapshot", "dom", "data", "result",
-                "response", "body", "text", "html", "page"]
-                .iter().any(|w| has(w)))
-    {
-        if has("log") || has("output") {
+    let any_affirmed = |ws: &[&str]| ws.iter().any(|w| affirmed(w));
+    if any_affirmed(&["truncated", "truncation"]) {
+        if ["log", "output", "entry", "message"]
+            .iter()
+            .any(|w| has(w))
+        {
             return Some(("error", "log-cap"));
         }
         return Some(("error", "snapshot-truncated"));
     }
-    let timeout_core = has("timeout") || pair("timed", "out")
-        || pair("time", "out")
-        || (has("deadline")
-            && ["exceeded", "passed", "expired", "reached", "hit",
-                "elapsed", "missed"].iter().any(|w| has(w)))
-        || (has("time") && has("limit")
-            && ["exceeded", "reached", "hit"].iter().any(|w| has(w)))
-        || (has("expired")
-            && ["timer", "callback", "script", "execution", "page",
-                "load", "loading", "worker", "request", "response",
-                "run", "process", "navigation", "render",
-                "rendering"].iter().any(|w| has(w)))
-        // Fix13 jad: took+too+long khud timeout concept hai,
-        // vishay shart nahi (page load took too long bhi).
-        || (has("took") && has("too") && has("long"));
-    // Hang shabd khud concept hai, vishay sirf label tay karta hai.
-    let hang_core = ["hang", "hung", "stalled", "stall"].iter().any(|w| has(w));
-    if timeout_core || hang_core {
+    const LOSS: &[&str] = &[
+        "elided", "trimmed", "dropped", "omitted", "purged",
+        "removed", "discarded", "shortened", "clipped", "cropped",
+        "erased", "deleted", "wiped", "lost", "missing",
+    ];
+    if (affirmed("cut") && (has("short") || has("off")))
+        || (any_affirmed(LOSS)
+            && words.iter().any(|w| DATA_SUBJECT.contains(&w.as_str())))
+    {
+        if ["log", "entry", "message", "output"]
+            .iter()
+            .any(|w| has(w))
+        {
+            return Some(("error", "log-cap"));
+        }
+        return Some(("error", "snapshot-truncated"));
+    }
+    if any_affirmed(&["incomplete", "unfinished"])
+        && words.iter().any(|w| DATA_SUBJECT.contains(&w.as_str()))
+    {
+        return Some(("error", "snapshot-truncated"));
+    }
+    if affirmed("took")
+        && (["age", "ages", "forever", "eternity"]
+            .iter()
+            .any(|w| has(w))
+            || (has("long")
+                && (["too", "far", "way", "much", "so", "very",
+                     "really"]
+                    .iter()
+                    .any(|w| has(w))
+                    || words.len() <= 4)))
+    {
         if has("callback") {
             return Some(("hang", "callback-timeout"));
         }
         if has("snapshot") {
             return Some(("hang", "snapshot-timeout"));
         }
-        if hang_core && !timeout_core {
+        return Some(("timeout", "timeout"));
+    }
+    if any_affirmed(&["exceeded", "exceed", "exceeds"])
+        && ["duration", "deadline", "window"].iter().any(|w| has(w))
+    {
+        return Some(("timeout", "timeout"));
+    }
+    if has("longer")
+        && ["allowed", "than", "limit", "expected"]
+            .iter()
+            .any(|w| has(w))
+    {
+        return Some(("timeout", "timeout"));
+    }
+    if affirmed("stack") && (has("overflow") || has("exceeded")) {
+        return Some(("error", "stack-overflow"));
+    }
+    if any_affirmed(&["hang", "hung", "stalled", "stall"])
+        && (words
+            .iter()
+            .any(|w| RUNNER_SUBJECT.contains(&w.as_str()))
+            || has("up")
+            || words.len() <= 3)
+    {
+        if has("callback") {
             return Some(("hang", "callback-timeout"));
         }
+        if has("snapshot") {
+            return Some(("hang", "snapshot-timeout"));
+        }
+        return Some(("hang", "callback-timeout"));
+    }
+    const AUX: &[&str] = &[
+        "was", "is", "has", "been", "be", "got", "were", "are",
+        "the", "a", "an", "of", "for", "after", "before", "during",
+        "while", "at", "in", "on", "to", "out", "timed", "time",
+        "timeout", "error", "failure", "occurred", "exceeded",
+        "reached", "hit",
+        "ms", "s", "sec", "second", "minute", "limit", "cap",
+    ];
+    let timed_out = words.windows(2).any(|w| {
+        (w[0] == "timed" || w[0] == "time") && w[1] == "out"
+    });
+    if (affirmed("timeout") || timed_out)
+        && words.iter().all(|w| {
+            AUX.contains(&w.as_str())
+                || RUNNER_SUBJECT.contains(&w.as_str())
+                || w.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        if has("callback") {
+            return Some(("hang", "callback-timeout"));
+        }
+        if has("snapshot") {
+            return Some(("hang", "snapshot-timeout"));
+        }
+        return Some(("timeout", "timeout"));
+    }
+    if affirmed("deadline")
+        && ["exceeded", "passed", "expired", "reached", "hit",
+            "elapsed", "missed"]
+            .iter()
+            .any(|w| has(w))
+    {
+        return Some(("timeout", "timeout"));
+    }
+    if has("time") && has("limit")
+        && any_affirmed(&["exceeded", "reached", "hit"])
+    {
+        return Some(("timeout", "timeout"));
+    }
+    if affirmed("expired")
+        && words
+            .iter()
+            .any(|w| RUNNER_SUBJECT.contains(&w.as_str()))
+    {
         return Some(("timeout", "timeout"));
     }
     for (core, label, status) in [
@@ -1715,16 +2098,20 @@ fn marker_verdict(text: &str) -> Option<(&'static str, &'static str)> {
             && (has("cap")
                 || (has("limit")
                     && ["exceeded", "reached", "hit", "full"]
-                        .iter().any(|w| has(w))))
+                        .iter()
+                        .any(|w| has(w))))
         {
             return Some((status, label));
         }
     }
-    let size_subject: Vec<&str> = ["script", "code", "input", "payload",
-        "output", "response", "request"]
-        .iter().filter(|w| has(w)).cloned().collect();
+    let size_subject: Vec<&str> = ["script", "code", "input",
+        "payload", "output", "response", "request"]
+        .iter()
+        .filter(|w| has(w))
+        .cloned()
+        .collect();
     let size_core = (has("too")
-            && ["big", "large", "huge", "long"].iter().any(|w| has(w)))
+        && ["big", "large", "huge", "long"].iter().any(|w| has(w)))
         || ((has("size") || has("length"))
             && ["exceeded", "reached", "hit"].iter().any(|w| has(w)))
         || ["huge", "oversized", "overlong"].iter().any(|w| has(w))
@@ -1735,8 +2122,49 @@ fn marker_verdict(text: &str) -> Option<(&'static str, &'static str)> {
         }
         return Some(("error", "script-too-large"));
     }
+    // Fallback dava: affirmed predicate + runner/data-vishay, ya
+    // negated good + vishay. Negated bad/anjaan marker me benign.
+    let subjects: Vec<&str> = words
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|w| RUNNER_SUBJECT.contains(w))
+        .collect();
+    // User-agent dava page-ghatna hai, runner marker nahi.
+    if !subjects.is_empty() && !has("user") {
+        let mut classes: Vec<&'static str> = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            if matches!(
+                w.as_str(),
+                "error" | "failure" | "exception" | "fault"
+                    | "issue" | "problem" | "rejection"
+            ) {
+                continue;
+            }
+            let cls = match predicate_class(w) {
+                Some(c) => c,
+                None => continue,
+            };
+            if RUNNER_SUBJECT.contains(&w.as_str())
+                && !matches!(cls, "bad" | "pending")
+            {
+                continue;
+            }
+            let neg = neg_idx.iter().any(|j| *j < i);
+            if matches!(cls, "bad" | "pending" | "unknown") && !neg
+                && subjects.iter().any(|s| *s != w.as_str())
+            {
+                classes.push(cls);
+            } else if cls == "good" && neg {
+                classes.push(cls);
+            }
+        }
+        if !classes.is_empty() {
+            return Some(assertion_label(&words, &classes));
+        }
+    }
     None
 }
+
 
 
 /// Stderr rolling OOM khoj (supervisor mirror): poori stream,
@@ -2117,6 +2545,17 @@ fn classify_key(key: &str) -> (Option<&'static str>, Vec<String>) {
     if errorish && negation && !double_neg {
         return (Some("negated"), tokens);
     }
+    // Fix14: negation + pending-head negated (noPending/
+    // pendingFree); notSettled settled parivar me hi rehta hai.
+    let pending_head = any_of(&[
+        "pending", "outstanding", "unresolved", "awaiting",
+        "deferred", "waiting", "queued", "unfinished",
+        "incomplete", "active", "running", "busy", "live", "hung",
+        "stalled",
+    ]);
+    if pending_head && negation && !double_neg && !has("settled") {
+        return (Some("negated"), tokens);
+    }
     // Bad-state aakaar: timedOut, memory/heap/ram+exceeded aadi;
     // value sach faisla karega, false/0 benign.
     let timed_out = tokens.windows(2).any(|w| {
@@ -2131,15 +2570,39 @@ fn classify_key(key: &str) -> (Option<&'static str>, Vec<String>) {
     }
     // Bound-qualifier wala naam seema hai, asal haalat nahi;
     // exceeded/reached/hit/remaining/left asal ghatna hai.
+    // Fix14: bound me cap/allowance bhi; asal-ghatna aakaar se
+    // (event-noun ya -ed participle) config chhoot kaatta hai.
     let bound = any_of(&[
         "max", "maximum", "limit", "limits", "threshold", "allowed",
-        "budget", "ceiling", "quota",
+        "budget", "ceiling", "quota", "cap", "allowance",
     ]);
-    let actual = any_of(&[
-        "exceeded", "reached", "hit", "occurred", "remaining", "left",
-    ]);
+    let event = any_of(&[
+        "exceeded", "reached", "hit", "occurred", "remaining",
+        "left", "overflow", "breach", "exhaustion", "depletion",
+        "saturation", "full", "missed", "dropped", "expired",
+    ]) || tokens.iter().any(|t| {
+        t.len() >= 5 && t.ends_with("ed") && !t.ends_with("eed")
+            && !matches!(
+                t.as_str(),
+                "allowed" | "enabled" | "disabled" | "configured"
+                    | "defined" | "specified" | "seeded"
+            )
+            && matches!(predicate_class(t), Some("bad" | "unknown"))
+    });
+    let actual = event;
     if has("truncated") || has("truncation") {
-        if any_of(&["length", "size"]) || (bound && !actual) {
+        // Config roop sirf seema-aakaar (truncationLimit);
+        // resultTruncatedForOutputCap kata saboot hai.
+        let config_shape = tokens.iter().all(|t| {
+            matches!(
+                t.as_str(),
+                "truncated" | "truncation" | "length" | "size"
+                    | "byte" | "bytes" | "limit" | "max" | "maximum"
+                    | "threshold" | "allowance" | "quota" | "budget"
+                    | "ceiling" | "allowed" | "cap"
+            )
+        });
+        if config_shape && (any_of(&["length", "size"]) || bound) {
             return (Some("config"), tokens);
         }
         return (Some("truncated"), tokens);
@@ -2149,6 +2612,9 @@ fn classify_key(key: &str) -> (Option<&'static str>, Vec<String>) {
         || (has("timeout") && any_of(&["count", "total", "hit", "occurred"]))
     {
         return (Some("counter"), tokens);
+    }
+    if bound && event {
+        return (Some("error"), tokens);
     }
     let subject = any_of(&[
         "timer", "async", "callback", "task", "job", "promise", "work",
@@ -2178,6 +2644,23 @@ fn classify_key(key: &str) -> (Option<&'static str>, Vec<String>) {
         }
         return (Some("settled"), tokens);
     }
+    // Vishay + ghatna naam saboot; vishay + good-completion
+    // goodstate (pageLoaded false = saboot, true = saaf).
+    let key_subject = tokens
+        .iter()
+        .any(|t| RUNNER_SUBJECT.contains(&t.as_str()));
+    if key_subject && event && !errorish {
+        return (Some("error"), tokens);
+    }
+    if key_subject
+        && tokens.iter().any(|t| {
+            predicate_class(t) == Some("good")
+                && !matches!(t.as_str(), "free" | "clean" | "ok")
+        })
+        && !any_of(&["status", "state"])
+    {
+        return (Some("goodstate"), tokens);
+    }
     if errorish && any_of(&["status", "state"]) {
         return (Some("error"), tokens);
     }
@@ -2193,7 +2676,7 @@ fn classify_key(key: &str) -> (Option<&'static str>, Vec<String>) {
             "level", "policy", "config", "setting", "enabled",
             "disabled", "mode", "max", "maximum", "limit", "allowed",
             "threshold", "rate", "ratio", "percent", "budget",
-            "ceiling", "quota",
+            "ceiling", "quota", "cap", "allowance",
         ]) {
             return (Some("config"), tokens);
         }
@@ -2280,6 +2763,28 @@ fn negated_evidence_raw(tokens: &[String], raw: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Goodstate-naam ka sach (supervisor mirror): true saaf,
+/// false/0 saboot, string dava grammar se.
+fn good_evidence_raw(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw == "null" || raw == "true" {
+        return false;
+    }
+    if raw == "false" {
+        return true;
+    }
+    if let Some(v) = unescape_json_string(raw) {
+        if matches!(norm_words(&v).as_str(), "false" | "no" | "0") {
+            return true;
+        }
+        return unknown_value_verdict_raw(raw, 0, false).is_some();
+    }
+    if raw.starts_with('[') || raw.starts_with('{') {
+        return value_has_evidence_raw(raw, 0);
+    }
+    raw.parse::<f64>().map(|n| n <= 0.0).unwrap_or(false)
+}
+
 /// Status/state value-arth (supervisor mirror).
 fn status_verdict_raw(raw: &str) -> Option<(&'static str, &'static str)> {
     let raw = raw.trim();
@@ -2306,7 +2811,11 @@ fn status_verdict_raw(raw: &str) -> Option<(&'static str, &'static str)> {
         return Some(got);
     }
     let norm = norm_words(&v);
-    let words: Vec<&str> = norm.split_whitespace().collect();
+    let owned: Vec<String> = norm
+        .split_whitespace()
+        .map(|w| singular(w))
+        .collect();
+    let words: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
     if words.len() > 3 {
         return None;
     }
@@ -2315,7 +2824,9 @@ fn status_verdict_raw(raw: &str) -> Option<(&'static str, &'static str)> {
     if words.iter().all(|w| matches!(
         *w, "ok" | "success" | "successful" | "ready" | "complete"
             | "completed" | "done" | "idle" | "settled" | "clean"
-            | "passed" | "pass" | "good" | "fine" | "normal"))
+            | "passed" | "pass" | "good" | "fine" | "normal"
+            | "healthy" | "online" | "live" | "alive" | "working"
+            | "active" | "available" | "responsive"))
     {
         return None;
     }
@@ -2360,9 +2871,10 @@ fn unknown_value_verdict_raw(
     depth: usize,
     bare: bool,
 ) -> Option<(&'static str, &'static str)> {
-    let mut stack: Vec<(usize, usize, usize)> = vec![(0, raw.len(), depth)];
+    let mut stack: Vec<(usize, usize, usize, bool)> =
+        vec![(0, raw.len(), depth, bare)];
     let mut seen = 0usize;
-    while let Some((start, end, d)) = stack.pop() {
+    while let Some((start, end, d, cur_bare)) = stack.pop() {
         seen += 1;
         if seen > 200_000 || d > 2000 {
             return Some(("error", "evidence-shape"));
@@ -2372,22 +2884,31 @@ fn unknown_value_verdict_raw(
         if trimmed.starts_with('[') {
             if let Some(spans) = array_element_spans(slice) {
                 for (a, b) in spans {
-                    stack.push((start + a, start + b, d + 1));
+                    stack.push((start + a, start + b, d + 1, cur_bare));
                 }
             }
             continue;
         }
         if trimmed.starts_with('{') {
             if let Some(fields) = top_fields(slice) {
-                for (_, _, vs, ve) in &fields {
-                    stack.push((start + vs, start + ve, d + 1));
+                for (key, _, vs, ve) in &fields {
+                    // Nested key parivar gehrai par barkarar
+                    // (supervisor mirror): config/negated/
+                    // goodstate/status ka akela enum overblock
+                    // nahi, bhes bare=false se bhi pakda jata hai.
+                    let child_bare = match classify_key(key).0 {
+                        Some("config" | "negated" | "goodstate"
+                             | "status") => false,
+                        _ => cur_bare,
+                    };
+                    stack.push((start + vs, start + ve, d + 1, child_bare));
                 }
             }
             continue;
         }
         if let Some(v) = unescape_json_string(trimmed.trim()) {
             if !is_blank(&v) {
-                if let Some(got) = unknown_str_verdict(&v, bare) {
+                if let Some(got) = unknown_str_verdict(&v, cur_bare) {
                     return Some(got);
                 }
             }
@@ -2405,147 +2926,11 @@ fn unknown_str_verdict(v: &str, bare: bool) -> Option<(&'static str, &'static st
     }
     let norm = norm_words(v);
     let parts: Vec<&str> = norm.split_whitespace().collect();
-    let expanded = expand_words(&parts);
-    let words: Vec<String> = expanded
+    let words: Vec<String> = expand_words(&parts)
         .iter()
-        .map(|t| {
-            match t.as_str() {
-                "errors" => "error", "failures" => "failure",
-                "exceptions" => "exception", "rejections" => "rejection",
-                "timers" => "timer", "callbacks" => "callback",
-                "timeouts" => "timeout", "hits" => "hit",
-                "caps" => "cap", "tasks" => "task", "jobs" => "job",
-                "promises" => "promise", "operations" => "operation",
-                "listeners" => "listener", "scripts" => "script",
-                "nodes" => "node", "limits" => "limit",
-                "settings" => "setting", "handlers" => "handler",
-                "logs" => "log", "faults" => "fault",
-                "issues" => "issue", "problems" => "problem",
-                "requests" => "request", "attempts" => "attempt",
-                "responses" => "response", "results" => "result",
-                other => other,
-            }
-            .to_string()
-        })
+        .map(|w| singular(w))
         .collect();
-    if words.is_empty() || words.len() > 6 {
-        return None;
-    }
-    let has = |w: &str| words.iter().any(|x| x == w);
-    let any_of = |ws: &[&str]| ws.iter().any(|w| has(w));
-    // Negation/saaf roop saboot nahi.
-    if any_of(&[
-        "no", "not", "never", "without", "non", "none", "zero",
-        "free", "less", "cleared", "clean", "ok", "success",
-        "successful", "ready", "done", "complete", "completed",
-        "settled", "idle", "passed", "pass", "good", "fine",
-        "normal", "loaded", "healthy",
-    ]) {
-        return None;
-    }
-    const BAD: &[&str] = &[
-        "error", "failure", "exception", "rejection", "failed",
-        "failing", "crashed", "crash", "denied", "aborted", "fatal",
-        "uncaught", "unhandled", "killed", "terminated", "hung",
-        "hang", "stalled", "stall", "timeout", "overflow", "broken",
-        "unhealthy", "fault", "issue", "problem", "rejected",
-        "errored", "died", "cancelled", "canceled", "disconnected",
-        "unreachable", "unavailable", "closed", "expired", "wrong",
-    ];
-    const PENDING_BAD: &[&str] = &[
-        "pending", "unsettled", "unresolved", "outstanding",
-        "awaiting", "deferred", "waiting", "queued", "running",
-        "loading", "incomplete", "unfinished", "busy", "processing",
-        "progress",
-    ];
-    const SUBJECT: &[&str] = &[
-        "script", "callback", "async", "timer", "listener", "worker",
-        "page", "js", "runtime", "execution", "promise", "operation",
-        "task", "job", "request", "response", "snapshot", "dom",
-        "process", "run", "load", "navigation", "render",
-        "rendering", "connection", "work", "something", "anything",
-        "it", "this", "that", "loading", "waiting", "session",
-    ];
-    const AUX: &[&str] = &[
-        "the", "a", "an", "was", "is", "were", "are", "has", "have",
-        "been", "be", "got", "occurred", "unknown", "still",
-        "currently", "remain", "remains", "remained", "in", "of",
-        "out", "timed", "time", "deadline", "exceeded", "expired",
-        "elapsed", "passed", "missed", "took", "too", "long", "load",
-        "loading", "wall", "clock", "stack", "call", "log", "output",
-        "code", "input", "payload", "size", "limit", "cap", "data",
-        "result", "body", "text", "html", "memory", "heap", "ram",
-        "full", "exhausted", "severe", "critical", "high", "attempt",
-        "again", "now", "to", "for", "with", "after", "before",
-        "during", "while", "at", "on", "by", "from", "unexpectedly",
-        "suddenly", "just", "went", "off", "cut", "cropped",
-        "clipped", "shortened",
-    ];
-    if !words.iter().all(|w| {
-        BAD.contains(&w.as_str())
-            || PENDING_BAD.contains(&w.as_str())
-            || SUBJECT.contains(&w.as_str())
-            || AUX.contains(&w.as_str())
-    }) {
-        return None;
-    }
-    let label = || -> (&'static str, &'static str) {
-        if any_of(&["killed", "terminated"]) {
-            ("killed", "killed")
-        } else if any_of(&["hang", "hung", "stalled", "stall"]) {
-            ("hang", "callback-timeout")
-        } else if any_of(&["timeout", "timed"]) {
-            ("timeout", "timeout")
-        } else if any_of(PENDING_BAD) && !any_of(BAD) {
-            ("error", "unsettled-async")
-        } else {
-            ("error", "callback-error")
-        }
-    };
-    // Vishay aur bad-state alag shabd ho (akela "loading" benign).
-    if (words.iter().any(|w| {
-        SUBJECT.contains(&w.as_str()) && !PENDING_BAD.contains(&w.as_str())
-    }) || (words.iter().any(|w| {
-        SUBJECT.contains(&w.as_str()) && PENDING_BAD.contains(&w.as_str())
-    }) && any_of(BAD)))
-        && (any_of(BAD) || any_of(PENDING_BAD))
-    {
-        return Some(label());
-    }
-    if any_of(&["still", "currently", "remain", "remains", "remained"])
-        && (any_of(BAD) || any_of(PENDING_BAD))
-    {
-        return Some(label());
-    }
-    if bare
-        && words.len() <= 4
-        && any_of(BAD)
-        && words.iter().all(|w| {
-            BAD.contains(&w.as_str())
-                || matches!(
-                    w.as_str(),
-                    "pending" | "unsettled" | "unresolved"
-                        | "outstanding" | "awaiting" | "deferred"
-                        | "occurred" | "unknown" | "again" | "now"
-                        | "still" | "currently"
-                )
-        })
-    {
-        return Some(label());
-    }
-    if bare
-        && words.len() <= 4
-        && words.iter().all(|w| {
-            matches!(
-                w.as_str(),
-                "pending" | "unsettled" | "unresolved"
-                    | "outstanding" | "awaiting" | "deferred"
-            )
-        })
-    {
-        return Some(label());
-    }
-    None
+    assertion_verdict(&words, bare)
 }
 
 fn array_element_spans(raw: &str) -> Option<Vec<(usize, usize)>> {
@@ -2729,6 +3114,14 @@ fn scan_evidence(text: &str) -> Option<(&'static str, String)> {
                             _ => 41,
                         };
                         candidates.push((pri, status, label.to_string()));
+                    }
+                    if is_container {
+                        stack.push((abs_s, abs_e, ScanCtx::Generic, depth + 1));
+                    }
+                }
+                Some("goodstate") => {
+                    if good_evidence_raw(raw) {
+                        candidates.push((40, "error", "callback-error".to_string()));
                     }
                     if is_container {
                         stack.push((abs_s, abs_e, ScanCtx::Generic, depth + 1));

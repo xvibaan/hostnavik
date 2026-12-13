@@ -142,6 +142,11 @@ function bootstrap(bridge, token, slotName, pageUrl) {
   } catch { /* na lage to purana vyavhaar, kami report me */ }
 
   let nodeCount = 0;
+  // Fix14 kata-saboot latch: DOM cap (node/attr/class/text/title)
+  // par kata hissa guest try/catch se chhupa nahi sakta — cap
+  // lagte hi latch sach, snapshotTruncated sach, status ok nahi.
+  // Exact-fit (500 node/32 attr/4096 text) kata nahi hai.
+  let domTruncated = false;
   let listenerTotal = 0;
   let nextTimerId = 1;
   let docTitle = '';
@@ -275,7 +280,11 @@ function bootstrap(bridge, token, slotName, pageUrl) {
     }
     return s;
   }
-  function capText(s) { return sliceStr(_String(s), 0, MAX_TEXT); }
+  function capText(s) {
+    const str = _String(s);
+    if (str.length > MAX_TEXT) domTruncated = true;
+    return sliceStr(str, 0, MAX_TEXT);
+  }
   function errMessage(e) {
     try { return fitStr(_String((e && e.message) || e), 512); }
     catch { return 'guest-threw'; }
@@ -350,6 +359,7 @@ function bootstrap(bridge, token, slotName, pageUrl) {
     for (let i = 0; i < s.length; i++) {
       if (isSpaceCode(codeAt(s, i))) throw new _SyntaxError('classList: invalid token');
     }
+    if (s.length > 64) domTruncated = true;
     return sliceStr(s, 0, 64);
   }
   // Class value (setAttribute/className) ke distinct token, cap ke saath.
@@ -358,15 +368,15 @@ function bootstrap(bridge, token, slotName, pageUrl) {
     const out = arr();
     for (let i = 0; i < toks.length; i++) append(out, checkClassToken(toks[i]));
     const dd = dedupe(out);
-    if (dd.length > MAX_CLASSES) throw new _Error('class-cap');
+    if (dd.length > MAX_CLASSES) { domTruncated = true; throw new _Error('class-cap'); }
     return dd;
   }
   function saveClasses(p, a) {
-    if (a.length > MAX_CLASSES) throw new _Error('class-cap');
+    if (a.length > MAX_CLASSES) { domTruncated = true; throw new _Error('class-cap'); }
     if (a.length === 0) { C(_mapDelete, p.attrs, ['class']); return; }
     if (!C(_mapHas, p.attrs, ['class']) &&
         C(_mapSizeGet, p.attrs, []) >= MAX_ATTRS_PER_EL) {
-      throw new _Error('attribute-cap');
+      { domTruncated = true; throw new _Error('attribute-cap'); }
     }
     C(_mapSet, p.attrs, ['class', C(_arrJoin, a, [' '])]);
   }
@@ -374,11 +384,12 @@ function bootstrap(bridge, token, slotName, pageUrl) {
     return C(_strLower, sliceStr(_String(name), 0, 64), []);
   }
   function setAttr(p, name, value) {
+    if (_String(name).length > 64) domTruncated = true;
     const n = attrName(name);
     if (!n) throw new _SyntaxError('setAttribute: naam khaali');
     const isNew = !C(_mapHas, p.attrs, [n]);
     if (isNew && C(_mapSizeGet, p.attrs, []) >= MAX_ATTRS_PER_EL) {
-      throw new _Error('attribute-cap');
+      { domTruncated = true; throw new _Error('attribute-cap'); }
     }
     if (n === 'class') classTokensOfValue(value); // class-cap jaanch, phir hi likho
     C(_mapSet, p.attrs, [n, capText(value)]);
@@ -386,7 +397,8 @@ function bootstrap(bridge, token, slotName, pageUrl) {
 
   class El {
     constructor(tag) {
-      if (nodeCount >= MAX_NODES) throw new _Error('dom-node-cap');
+      if (nodeCount >= MAX_NODES) { domTruncated = true; throw new _Error('dom-node-cap'); }
+      if (_String(tag).length > 32) domTruncated = true;
       nodeCount++;
       C(_wmSet, priv, [this, {
         tag: C(_strUpper, sliceStr(_String(tag), 0, 32), []), nodeType: 1,
@@ -410,7 +422,7 @@ function bootstrap(bridge, token, slotName, pageUrl) {
       classTokensOfValue(v); // class-cap jaanch pehle, state tabhi badle
       if (!C(_mapHas, p.attrs, ['class']) &&
           C(_mapSizeGet, p.attrs, []) >= MAX_ATTRS_PER_EL) {
-        throw new _Error('attribute-cap');
+        { domTruncated = true; throw new _Error('attribute-cap'); }
       }
       C(_mapSet, p.attrs, ['class', capText(v)]);
     }
@@ -418,19 +430,19 @@ function bootstrap(bridge, token, slotName, pageUrl) {
       const p = privOf(this);
       return _freeze({
         add: (...cs) => {
-          if (cs.length > MAX_CLASSLIST_ARGS) throw new _Error('class-cap');
+          if (cs.length > MAX_CLASSLIST_ARGS) { domTruncated = true; throw new _Error('class-cap'); }
           const a = classListOf(p);
           for (let i = 0; i < cs.length; i++) {
             const t = checkClassToken(cs[i]);
             if (arrIndex(a, t) < 0) {
-              if (a.length >= MAX_CLASSES) throw new _Error('class-cap');
+              if (a.length >= MAX_CLASSES) { domTruncated = true; throw new _Error('class-cap'); }
               append(a, t);
             }
           }
           saveClasses(p, a);
         },
         remove: (...cs) => {
-          if (cs.length > MAX_CLASSLIST_ARGS) throw new _Error('class-cap');
+          if (cs.length > MAX_CLASSLIST_ARGS) { domTruncated = true; throw new _Error('class-cap'); }
           const drop = arr();
           for (let i = 0; i < cs.length; i++) {
             append(drop, sliceStr(_String(cs[i]), 0, 64));
@@ -449,7 +461,7 @@ function bootstrap(bridge, token, slotName, pageUrl) {
           const i = arrIndex(a, t);
           const want = force === undefined ? i < 0 : !!force;
           if (want && i < 0) {
-            if (a.length >= MAX_CLASSES) throw new _Error('class-cap');
+            if (a.length >= MAX_CLASSES) { domTruncated = true; throw new _Error('class-cap'); }
             append(a, t);
             saveClasses(p, a);
             return true;
@@ -558,7 +570,7 @@ function bootstrap(bridge, token, slotName, pageUrl) {
 
   class TextNode {
     constructor(text) {
-      if (nodeCount >= MAX_NODES) throw new _Error('dom-node-cap');
+      if (nodeCount >= MAX_NODES) { domTruncated = true; throw new _Error('dom-node-cap'); }
       nodeCount++;
       C(_wmSet, priv, [this, {
         tag: '#text', nodeType: 3, children: arr(), parent: null,
@@ -639,7 +651,10 @@ function bootstrap(bridge, token, slotName, pageUrl) {
   const document = _freeze({
     documentElement, head, body,
     get title() { return docTitle; },
-    set title(v) { docTitle = sliceStr(capText(v), 0, 256); },
+    set title(v) {
+      if (_String(v).length > 256) domTruncated = true;
+      docTitle = sliceStr(capText(v), 0, 256);
+    },
     createElement(tag) { return new El(tag); },
     createTextNode(text) { return new TextNode(text); },
     getElementById(id) { return findById(documentElement, id); },
@@ -904,7 +919,7 @@ function bootstrap(bridge, token, slotName, pageUrl) {
     const bodyBudget = MAX_SNAPSHOT_BYTES - prefixBytes - suffixBytes;
     const parts = arr();
     let bytes = 0;
-    let truncated = false;
+    let truncated = domTruncated;
     const push = (s, byteLen) => {
       append(parts, s);
       bytes += byteLen === undefined ? s.length : byteLen;
@@ -1046,10 +1061,12 @@ function bootstrap(bridge, token, slotName, pageUrl) {
       return '{"seeded":0,"skipped":0}';
     }
     if (typeof seed.title === 'string') {
+      if (seed.title.length > 256) domTruncated = true;
       docTitle = sliceStr(capText(seed.title), 0, 256);
     }
     const build = (node, parent, depth) => {
-      if (depth > 128 || !node || typeof node !== 'object') { skipped++; return; }
+      if (depth > 128) { domTruncated = true; skipped++; return; }
+      if (!node || typeof node !== 'object') { skipped++; return; }
       if (typeof node.text === 'string' && node.tag === undefined) {
         try {
           parent.appendChild(new TextNode(node.text));
@@ -1076,6 +1093,7 @@ function bootstrap(bridge, token, slotName, pageUrl) {
           try { setAttr(privOf(el), name, value); } catch { skipped++; }
         }
         if (node.attrs.length > MAX_ATTRS_PER_EL) {
+          domTruncated = true;
           skipped += node.attrs.length - MAX_ATTRS_PER_EL;
         }
       }

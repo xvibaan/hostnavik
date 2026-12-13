@@ -34,10 +34,11 @@ MIT license.
 
 ## Honest status
 
-This is **early staging code, not a finished browser** (checked 2026-12-13):
+This is **early staging code, not a finished browser** (checked 2026-12-14):
 
 - Feature parity: **5/42**
 - P0 security issues closed: **0/15**
+- Merged crate tests: **291 pass, 9 fail** (known redaction leaks/overblocks, being fixed)
 - Replacing Chromium today: **NO-GO**
 - No 10x speed claim — that proof does not exist yet
 

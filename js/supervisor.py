@@ -184,6 +184,17 @@ navigation render rendering connection dom response responses
 results data body text html cut cropped clipped shortened
 cancelled canceled disconnected unreachable unavailable closed
 died wrong went session unexpectedly suddenly just
+renderer tab tabs froze frozen stuck halted panicked vanished
+unresponsive missing blank reset abandoned elided dropped trimmed
+entry entries allowance depleted breached drained saturated
+overflowed offline asleep silent absent empty exploded disappeared
+refused omitted purged removed discarded erased deleted wiped
+incomplete follows short ages forever duration response reply
+answer signal heartbeat alive awake working loaded completed
+finished saved succeeded resolved cleared delivered arrived fired
+responded returned connected recovered restored rendered executed
+success successfully healthy online ready done good fine normal
+welcome hello thanks please morning visitors photo user cat lunch
 """.split())
 _PLURAL = {"errors": "error", "failures": "failure",
            "exceptions": "exception", "rejections": "rejection",
@@ -241,8 +252,28 @@ def _expand_words(words):
             out.append(w)
         else:
             seg = _segment(w)
+            # Fix14: morphology predicate (motionless/unresponsive)
+            # anjaan-tukda segmentation se na toote; glued roop
+            # (workerkilled) saare-stem tukdo par hi khulta hai.
+            if seg and _predicate_class(w) and \
+                    not all(piece in _STEMS for piece in seg):
+                seg = None
             out.extend(seg if seg else [w])
     return out
+
+
+def _singular(w):
+    """Plural ek-roop aakaar se (fix14): workers->worker,
+    pages->page, entries->entry, processes->process. status/this/
+    gas jaise shabd nahi katte (us/is/ss seema)."""
+    if len(w) > 4 and w.endswith("ies"):
+        return w[:-3] + "y"
+    if len(w) > 4 and w.endswith(("ses", "xes", "zes", "ches", "shes")):
+        return w[:-2]
+    if len(w) > 3 and w.endswith("s") and \
+            not w.endswith(("ss", "us", "is")):
+        return w[:-1]
+    return w
 
 
 def _key_tokens(key):
@@ -250,7 +281,7 @@ def _key_tokens(key):
     ek-roop. (raw_tokens, singular_tokens) — plural jaankari
     counter niyam (timeouts) ke liye bachi rehti hai."""
     raw = _expand_words(_norm_words(key).split())
-    return raw, [_PLURAL.get(t, t) for t in raw]
+    return raw, [_singular(_PLURAL.get(t, t)) for t in raw]
 
 
 def _is_oom_words(words):
@@ -317,16 +348,268 @@ def _is_oom_text(s):
     return _is_oom_words(_norm_words(s).split())
 
 
+# --- Fix14 structural arth-grammar: shabd-suchi se aage.
+# Jad (fix13 verifier FAIL): unknown value sirf band shabd-suchi
+# (allowed-words) se pakda jata tha; naya arth-shabd, negation ulta
+# arth, plural roop — sab leak. Naya niyam aakaar par hai:
+#   1. Predicate pehchan morphology se: -ed/-en participle, -ing
+#      state, -less, un-/in-/im- + adj-suffix, irregular past/state
+#      band varg. Naya bad-shabd (exploded/disappeared/refused)
+#      suchi me na ho tab bhi predicate banta hai.
+#   2. Polarity: affirmed bad/pending/anjaan predicate = saboot;
+#      negated bad = saaf; negated good-completion (never loaded,
+#      not cleared, no response) = saboot; affirmed good = saaf.
+#      Anjaan predicate structural assertion me fail-closed hai —
+#      'ok' sirf saaf completion par, anjaan haalat-dava saaf nahi.
+#   3. Plural aakaar se ek-roop (_singular), suchi se nahi.
+# Page content (title/text/attrs/logs/result) scan context me hi
+# chhootta hai; ye grammar sirf structural field/marker/status par.
+_BAD_PRED = set("""error failure exception rejection failed failing
+crashed crash denied aborted fatal uncaught unhandled killed
+terminated hung hang stalled stall timeout overflow broken
+unhealthy fault issue problem rejected errored died cancelled
+canceled disconnected unreachable unavailable closed expired wrong
+froze frozen stuck dead gone lost broke shut cut reset asleep
+offline down blank empty absent silent missing defunct inert
+kaput zombie truncation truncated denied refused vanished
+disappeared exploded halted panicked abandoned elided dropped
+trimmed omitted purged removed discarded shortened clipped cropped
+erased deleted wiped exceeded breached exhausted depleted drained
+saturated overflowed missed denied unreachable interruption
+ disruption outage downtime glitch""".split())
+_GOOD_PRED = set("""loaded completed finished saved succeeded
+success successful resolved cleared settled done ready healthy
+online live alive awake working passed pass recovered restored
+connected delivered arrived fired responded answered returned
+rendered executed ran present visible shown available responsive
+load fire resolve settle clear complete finish respond answer
+return arrive deliver connect recover save render execute run
+start began begun opened established ok good fine normal idle
+clean free
+presented displayed painted mounted hydrated published posted sent
+received acknowledged confirmed verified approved accepted applied
+installed registered uploaded downloaded imported exported generated
+created built compiled deployed launched initialized initialised
+started submitted shipped usable accessible reachable readable
+writable operable functional operational interactive drawn shown
+completed done""".split())
+# Fix15: jaan-bujh app/UI ghatna varg (marker/key me benign, nested
+# assertion me nahi): photo cropped / form submitted / panel hidden
+# runner saboot nahi. Anjaan -ed is varg se bahar fail-closed hai.
+_BENIGN_EVENT = set("""cropped resized edited compressed converted
+formatted skipped paused resumed muted unmuted liked shared
+bookmarked followed printed copied pasted typed clicked tapped
+hovered scrolled zoomed rotated flipped filtered sorted selected
+checked unchecked toggled expanded collapsed hidden animated
+highlighted focused blurred pressed dragged dropped-file""".split())
+_BENIGN_DOMAIN = set("""photo image picture video audio media
+banner advertisement fetch user visitor customer""".split())
+# Absence me benign varg: bina-charge/delay jaisi aam baat structural
+# note me saboot nahi; anjaan ummeed-noun fail-closed hai.
+_BENIGN_ABSENCE = set("""charge cost fee price ad advertisement
+sugar doubt hassle worry spam clutter delay interruption
+disruption outage downtime glitch""".split())
+_PENDING_PRED = set("""pending unsettled unresolved outstanding
+awaiting deferred waiting queued running loading incomplete
+unfinished busy processing progress spinning hanging active""".split())
+# active akela status/label benign hai; subject ke saath pending
+# arth key-grammar me hai, value assertion me nahi.
+_PENDING_PRED.discard("active")
+_NEUTRAL = set("""occurred happened went took became become seems
+seemed looks looked""".split())
+_GREETING = set("""welcome hello hi thanks thank please bye
+goodbye morning afternoon evening visitors visitor""".split())
+_EXPECTED_NOUN = set("""response reply answer result output data
+signal heartbeat connection access permission entry record""".split())
+_EN_PARTICIPLE = set("""frozen broken hidden forgotten stolen
+fallen swollen beaten driven shaken written taken given shown
+drawn grown known thrown worn torn born""".split())
+_RUNNER_SUBJECT = set("""script callback async timer listener
+worker page js runtime execution promise operation task job request
+response snapshot dom process run load navigation render rendering
+connection work session renderer tab browser engine thread socket
+client server host guest sandbox isolate context frame window
+document element node queue pipeline handler queue output log
+entry record item row line message event content payload detail
+info history result data body text html code input""".split())
+_DATA_SUBJECT = set("""log output snapshot dom data result response
+body text html page entry record item row line message event
+content payload detail info history queue error callback""".split())
+_NEG = set("""no not never without none non""".split())
+
+
+def _predicate_class(w):
+    """Shabd ka predicate varg aakaar se: bad/good/pending/unknown
+    (morphology wala anjaan predicate) ya None (predicate nahi)."""
+    if w in _BAD_PRED:
+        return "bad"
+    if w in _GOOD_PRED:
+        return "good"
+    if w in _PENDING_PRED:
+        return "pending"
+    if w in _NEUTRAL or w in _GREETING:
+        return None
+    if w in _EN_PARTICIPLE:
+        return "unknown"
+    if len(w) >= 5 and w.endswith("ed") and not w.endswith("eed") \
+            and w not in ("indeed", "hundred", "sacred", "kindred"):
+        return "unknown"
+    if len(w) >= 6 and w.endswith("ing") and w not in (
+            "string", "during", "morning", "evening", "ceiling",
+            "king", "thing", "spring"):
+        return "unknown"
+    if len(w) >= 6 and w.endswith("less") and w not in (
+            "unless", "nevertheless"):
+        return "bad"
+    for pre in ("un", "in", "im", "ir", "non"):
+        if w.startswith(pre) and len(w) >= len(pre) + 4 and \
+                w.endswith(("ive", "able", "ible", "ed", "en",
+                            "ing", "ous")):
+            return "bad"
+    return None
+
+
+def _neg_prefix_stem(w):
+    """un-/in-/im-/ir-/non-/dis- upasarg ka stem (undelivered ->
+    delivered): dohri negation pehchan ke liye."""
+    for pre in ("un", "in", "im", "ir", "non", "dis"):
+        if w.startswith(pre) and len(w) >= len(pre) + 4:
+            stem = w[len(pre):]
+            if _predicate_class(stem) or stem.endswith("ed"):
+                return stem
+    return None
+
+
+def _adj_shape(w):
+    """Visheshan aakaar: -able/-ible/-ive/-ous/-ful/-al (usable,
+    readable, functional). Negated roop hi saboot hai, affirmed
+    akela nahi (worker usable saaf hai)."""
+    return len(w) >= 6 and w.endswith(
+        ("able", "ible", "ive", "ous", "ful")) or \
+        (len(w) >= 8 and w.endswith("al") and
+         w not in ("arrival", "denial", "removal", "signal"))
+
+
+def _assertion_label(words, classes):
+    wset = set(words)
+    if wset & {"killed", "terminated", "dead", "died"}:
+        return ("killed", "killed")
+    if wset & {"hang", "hung", "stalled", "stall", "froze",
+               "frozen", "spinning", "stuck"}:
+        return ("hang", "callback-timeout")
+    if wset & {"timeout", "timed"}:
+        return ("timeout", "timeout")
+    if classes and classes <= {"pending"}:
+        return ("error", "unsettled-async")
+    return ("error", "callback-error")
+
+
+def _assertion_verdict(words, bare=True):
+    """Chhota structural haalat-dava (<=6 shabd) polarity se:
+    affirmed bad/pending/anjaan predicate saboot, negated bad
+    saaf, negated good/anjaan saboot, affirmed good saaf, absence
+    (no response) saboot. Lambi ordinary sentence, greeting,
+    akela label (loading/hello) benign. bare=False (config value)
+    akela shabd enum chhoot, dava-phrase saboot hi hai."""
+    if not words or len(words) > 6:
+        return None
+    if len(words) == 1 and not bare:
+        return None
+    preds = [(i, w, _predicate_class(w)) for i, w in enumerate(words)]
+    preds = [(i, w, c) for i, w, c in preds if c]
+    neg_idx = [i for i, w in enumerate(words) if w in _NEG]
+    free_neg = any(w in ("free", "less") for w in words)
+
+    def negated(i, cls):
+        if any(j < i for j in neg_idx):
+            return True
+        # error-free / pending-free: free bad/pending ko kaatta hai.
+        return free_neg and cls in ("bad", "pending")
+
+    # Greeting/ordinary: bad dava na ho to benign (thanks for
+    # visiting, welcome to our page).
+    if set(words) & _GREETING and not any(
+            c in ("bad", "pending") and not negated(i, c)
+            for i, w, c in preds) and not any(
+            c == "good" and negated(i, c) for i, w, c in preds):
+        return None
+    # Absence (fix15 jad): no/without/none + anjaan ummeed-noun bhi
+    # saboot hai (no beacon from gateway, without receipt) — noun
+    # suchi par nahi. Bad/pending noun negated saaf hai (no errors,
+    # no pending, without interruption); benign-absence varg
+    # (without charge) aur greeting saaf hai.
+    for j in neg_idx:
+        if words[j] not in ("no", "without", "none"):
+            continue
+        for w in words[j + 1:j + 4]:
+            if w in ("any", "longer", "more", "further", "a", "an",
+                     "the"):
+                continue
+            cls = _predicate_class(w)
+            if cls in ("bad", "pending") or w in _BENIGN_ABSENCE \
+                    or w in _GREETING or w in _NEUTRAL:
+                break
+            if w in ("from", "of", "for", "to", "in", "on", "at"):
+                break
+            return ("error", "callback-error")
+    # Negated visheshan-aakaar (not usable/readable/functional):
+    # good-capability ulta hai, suchi bina. not applicable/required
+    # jaisi aam baat chhoot hai.
+    for j in neg_idx:
+        if words[j] in ("not", "never", "no"):
+            for w in words[j + 1:j + 3]:
+                if w in ("applicable", "required", "needed",
+                         "necessary", "longer", "more", "yet", "now",
+                         "again", "only", "just"):
+                    continue
+                if _predicate_class(w) is None and _adj_shape(w):
+                    return ("error", "callback-error")
+                break
+    success_guard = bool(set(words) & {"successfully", "success"})
+    evidence_classes = set()
+    for i, w, cls in preds:
+        neg = negated(i, cls)
+        # Dohri negation: not undelivered / not unresponsive —
+        # upasarg wala predicate bahari negation se saaf hai.
+        if neg and _neg_prefix_stem(w):
+            continue
+        if cls in ("bad", "pending") and not neg:
+            # Akela label benign: loading/waiting/running.
+            if len(words) == 1 and w in ("loading", "waiting",
+                                         "running", "processing",
+                                         "busy", "hanging",
+                                         "spinning"):
+                continue
+            evidence_classes.add(cls)
+        elif cls == "good" and neg:
+            evidence_classes.add(cls)
+        elif cls == "unknown" and neg and len(words) >= 2:
+            evidence_classes.add(cls)
+        elif cls == "unknown" and not neg:
+            if success_guard:
+                continue
+            # Akela -ing label benign (visiting); -ed/-en/-less/
+            # un- akela bhi haalat hai (halted/stuck/unresponsive).
+            if len(words) == 1 and w.endswith("ing"):
+                continue
+            evidence_classes.add(cls)
+    if evidence_classes:
+        return _assertion_label(words, evidence_classes)
+    return None
+
+
 def _marker_verdict(text):
-    """Marker arth-grammar: chhota roop (<=7 shabd), saare shabd
-    band filler-varg me (sahayak shabd was/has/been, vishay, parinaam),
-    aur core concept — timeout/deadline-exceeded, hang, log/output
-    cap-limit, script/code size, stack overflow. `deadline was
-    exceeded`, `script size limit exceeded`, `script huge` ek
-    niyam se; lambi ordinary sentence aur `TimeoutError: fetch
-    failed` (fetch filler se bahar) marker nahi."""
-    words = _expand_words(_norm_words(text).split())
-    if not words or len(words) > 7:
+    """Marker arth-grammar (fix14 structural): scriptErrors/
+    callbackErrors entry runner-cap/loss/duration dava ho to
+    saboot. Filler-band hata: core concept aakaar se — truncated
+    kahin bhi (negation chhod), loss-predicate + data-vishay,
+    took+long/ages, exceeded+duration, hang+runner-vishay, aur
+    affirmed predicate + runner/data-vishay. Photo cropped /
+    fetch failed / user cancelled vishay-varg se bahar benign;
+    negated dava (not truncated, never froze) benign."""
+    words = [_singular(w) for w in
+             _expand_words(_norm_words(text).split())]
+    if not words or len(words) > 8:
         return None
     wset = set(words)
     compact = "".join(words)
@@ -336,74 +619,106 @@ def _marker_verdict(text):
         return ("killed", f"signal-{compact[6:]}")
     if len(words) == 2 and words[0] == "signal" and words[1].isdigit():
         return ("killed", f"signal-{words[1]}")
-    filler = {"was", "is", "has", "been", "be", "got", "were", "are",
-              "the", "a", "an", "of", "for", "after", "before",
-              "during", "while", "at", "in", "on", "to",
-              "script", "code", "input", "payload", "output", "log",
-              "callback", "snapshot", "execution", "async", "timer",
-              "listener", "worker", "page", "task", "job",
-              "operation", "run", "process", "stack", "call",
-              "timeout", "timed", "time", "out", "deadline",
-              "exceeded", "exceed", "exceeds", "reached", "hit",
-              "expired", "elapsed", "passed", "hang", "hung",
-              "stalled", "stall", "error", "failure", "failed",
-              "occurred", "limit", "cap", "size", "length", "too",
-              "big", "large", "huge", "long", "oversized",
-              "overlong", "maximum", "max", "allowed", "full",
-              "overflow", "waiting", "response", "request", "requests",
-              "took", "load", "loading", "wall", "clock", "missed",
-              # Fix13: kata-hua (truncated) bhi runner-cap concept
-              # hai, key roop ki tarah shabd roop bhi saboot.
-              "truncated", "truncation", "dom", "data", "result",
-              "body", "text", "html", "navigation", "render",
-              "rendering", "connection", "cut", "cropped",
-              "clipped", "shortened", "off"}
-    if not wset <= filler:
-        return None
-    pair = lambda a, b: any(words[i:i + 2] == [a, b]
-                            for i in range(len(words) - 1))
-    if "stack" in wset and wset & {"overflow", "exceeded"}:
-        return ("error", "stack-overflow")
-    # Fix13 jad: truncated/truncation concept kahin bhi ho (log
-    # output / snapshot / dom / akela) to ok nahi — kata saboot
-    # poora saboot nahi banta. Negation shabd (not/no) filler me
-    # nahi, isliye "not truncated" benign rehta hai.
-    if wset & {"truncated", "truncation"} or \
-            (wset & {"cut", "cropped", "clipped", "shortened"} and
-             wset & {"log", "output", "snapshot", "dom", "data",
-                     "result", "response", "body", "text", "html",
-                     "page"}):
-        if wset & {"log", "output"}:
+    neg_idx = [i for i, w in enumerate(words) if w in _NEG]
+
+    def affirmed(word):
+        return any(w == word and not any(j < i for j in neg_idx)
+                   for i, w in enumerate(words))
+
+    def any_affirmed(ws):
+        return any(affirmed(w) for w in ws)
+
+    # Kata-hua concept kahin bhi, negation chhod kar.
+    if any_affirmed(("truncated", "truncation")):
+        if wset & {"log", "output", "entry", "message"}:
             return ("error", "log-cap")
         return ("error", "snapshot-truncated")
-    timeout_core = "timeout" in wset or pair("timed", "out") or \
-        pair("time", "out") or \
-        ("deadline" in wset and wset & {"exceeded", "passed",
-                                        "expired", "reached", "hit",
-                                        "elapsed", "missed"}) or \
-        ("time" in wset and "limit" in wset and
-         wset & {"exceeded", "reached", "hit"}) or \
-        ("expired" in wset and wset & {"timer", "callback",
-                                       "script", "execution",
-                                       "page", "load", "loading",
-                                       "worker", "request",
-                                       "response", "run",
-                                       "process", "navigation",
-                                       "render", "rendering"}) or \
-        ("took" in wset and "too" in wset and "long" in wset)
-    # Fix13 jad: took+too+long khud timeout concept hai; vishay
-    # (page load / script / akela) shart nahi, filler band hi
-    # lambi ordinary sentence ko bahar rakhta hai.
-    # Hang shabd bhi khud concept hai (worker/page hung), vishay
-    # sirf label tay karta hai.
-    hang_core = bool(wset & {"hang", "hung", "stalled", "stall"})
-    if timeout_core or hang_core:
+    # Loss-predicate + data-vishay (entries dropped, html trimmed,
+    # output cut short). Cut short/off akela bhi idiom saboot hai.
+    success_guard = bool(wset & {"successfully", "success"})
+    loss = ("elided", "trimmed", "dropped", "omitted", "purged",
+            "removed", "discarded", "shortened", "clipped",
+            "erased", "deleted", "wiped", "lost", "missing",
+            "abridged", "condensed", "pruned", "snipped",
+            "curtailed", "abbreviated")
+    # Fix15: loss-predicate + anjaan vishay bhi kata saboot hai
+    # (vault abridged), vishay suchi par nahi. Benign-domain vishay
+    # (photo deleted) aur success-guard chhoot hai; cropped sirf
+    # data-vishay par hai (photo cropped benign barkarar).
+    benign_domain_only = bool(wset & _BENIGN_DOMAIN) and not \
+        (wset & _DATA_SUBJECT)
+    if not success_guard and not benign_domain_only and \
+            ((affirmed("cut") and wset & {"short", "off"}) or
+             (any_affirmed(loss) and len(words) >= 2) or
+             (affirmed("cropped") and wset & _DATA_SUBJECT)):
+        if wset & {"log", "entry", "message", "output"}:
+            return ("error", "log-cap")
+        return ("error", "snapshot-truncated")
+    if any_affirmed(("incomplete", "unfinished")) and \
+            len(words) >= 2 and not success_guard:
+        return ("error", "snapshot-truncated")
+    # Duration-excess aakaar: anjaan vishay + indefinitely/endlessly
+    # (uplink lingered indefinitely) timeout hai, suchi bina.
+    if any_affirmed(("indefinitely", "endlessly", "eternally")) \
+            and len(words) >= 2:
+        return ("timeout", "timeout")
+    # Duration-excess: took far/way/too long, took ages/forever,
+    # exceeded allowed duration, longer than allowed.
+    if affirmed("took") and (wset & {"age", "ages", "forever",
+                                     "eternity"} or
+                             ("long" in wset and
+                              (wset & {"too", "far", "way", "much",
+                                       "so", "very", "really"} or
+                               len(words) <= 4))):
         if "callback" in wset:
             return ("hang", "callback-timeout")
         if "snapshot" in wset:
             return ("hang", "snapshot-timeout")
-        if hang_core and not timeout_core:
+        return ("timeout", "timeout")
+    if any_affirmed(("exceeded", "exceed", "exceeds")) and \
+            wset & {"duration", "deadline", "window"}:
+        return ("timeout", "timeout")
+    if "longer" in wset and wset & {"allowed", "than", "limit",
+                                    "expected"}:
+        return ("timeout", "timeout")
+    if affirmed("stack") and wset & {"overflow", "exceeded"}:
+        return ("error", "stack-overflow")
+    # Hang: runner-vishay ya hung-up ya akela roop.
+    if any_affirmed(("hang", "hung", "stalled", "stall")) and \
+            (wset & _RUNNER_SUBJECT or "up" in wset or
+             len(words) <= 3):
+        if "callback" in wset:
             return ("hang", "callback-timeout")
+        if "snapshot" in wset:
+            return ("hang", "snapshot-timeout")
+        return ("hang", "callback-timeout")
+    # Timeout aakaar: timeout + aux/runner-vishay/ank hi (fetch
+    # failed wala TimeoutError marker nahi banta).
+    aux = {"was", "is", "has", "been", "be", "got", "were", "are",
+           "the", "a", "an", "of", "for", "after", "before",
+           "during", "while", "at", "in", "on", "to", "out",
+           "timed", "time", "timeout", "error", "failure",
+           "occurred", "exceeded", "reached", "hit",
+           "ms", "s", "sec", "second", "minute", "limit", "cap"}
+    if (affirmed("timeout") or
+            any(words[i:i + 2] in (["timed", "out"], ["time", "out"])
+                for i in range(len(words) - 1))) and \
+            all(w in aux or w in _RUNNER_SUBJECT or w.isdigit()
+                for w in words):
+        if "callback" in wset:
+            return ("hang", "callback-timeout")
+        if "snapshot" in wset:
+            return ("hang", "snapshot-timeout")
+        return ("timeout", "timeout")
+    if affirmed("deadline") and wset & {"exceeded", "passed",
+                                        "expired", "reached",
+                                        "hit", "elapsed",
+                                        "missed"}:
+        return ("timeout", "timeout")
+    if "time" in wset and "limit" in wset and \
+            any_affirmed(("exceeded", "reached", "hit")):
+        return ("timeout", "timeout")
+    if affirmed("expired") and wset & _RUNNER_SUBJECT:
         return ("timeout", "timeout")
     for core, label, status in (("log", "log-cap", "error"),
                                 ("output", "output-cap", "killed")):
@@ -424,8 +739,30 @@ def _marker_verdict(text):
         if size_subject == {"output"}:
             return ("killed", "output-cap")
         return ("error", "script-too-large")
-    return None
-
+    # Fallback dava (fix15 jad): marker = wahi assertion grammar,
+    # vishay suchi bina — anjaan vishay fail-closed hai (rasterizer
+    # shattered marker me bhi saboot, nested jaisa hi). Chhoot sirf
+    # aakaar se: success-guard, user-agent, benign-event predicate,
+    # benign-domain+failed/cancelled, error-naam wali aam script
+    # galti (TypeError: ...), cannot-read jaisi aam JS galti.
+    if success_guard or "user" in wset or "visitor" in wset:
+        return None
+    if words and words[0].endswith("error") and len(words[0]) > 5:
+        return None
+    if words[:1] in (["cannot"], ["cant"], ["couldnt"]) and \
+            len(words) >= 2 and words[1] in (
+                "read", "access", "set", "get", "call", "convert",
+                "assign", "define", "find", "create"):
+        return None
+    preds = [w for w in words if _predicate_class(w)]
+    if preds and all(w in _BENIGN_EVENT for w in preds):
+        return None
+    if wset & _BENIGN_DOMAIN and preds and all(
+            w in _BENIGN_EVENT or w in ("failed", "cancelled",
+                                        "canceled")
+            for w in preds):
+        return None
+    return _assertion_verdict(words, bare=True)
 
 
 class OomScanner:
@@ -707,7 +1044,42 @@ def _classify_key(key):
     double_neg = bool(tset & {"not", "never"}) and bool(
         tset & {"no", "free", "less", "cleared", "clean", "without",
                 "none", "zero"})
+    # Fix15: negation parivar aakaar se — no/not/without/free/clean
+    # + koi bhi head (noBeacon, backlogFree, queueFree) negated hai,
+    # head suchi par nahi. not+good ulta hai (notReady/notLoaded:
+    # true saboot) — woh error parivar hai. Config aakaar
+    # (noErrorMode) aur bound seema chhoot hai.
+    config_token = bool(tset & {"mode", "policy", "config",
+                                "setting", "handler", "level",
+                                "rate", "ratio", "percent"})
+    good_token = any(_predicate_class(t) == "good" and
+                     t not in ("free", "clean", "ok", "cleared")
+                     for t in tokens)
+    bound_token = bool(tset & {"max", "maximum", "limit", "limits",
+                               "threshold", "allowed", "budget",
+                               "ceiling", "quota", "cap",
+                               "allowance"})
+    if negation and not double_neg and len(tokens) >= 2 and \
+            not config_token and not bound_token:
+        if good_token and tset & {"not", "never", "no", "without",
+                                  "non", "none"}:
+            return "error", tokens
+        if not good_token:
+            return "negated", tokens
     if errorish and negation and not double_neg:
+        return "negated", tokens
+    # Fix14: negation + pending-head bhi negated hai (noPending/
+    # pendingFree/noActiveTimers): truthy saaf, false saboot.
+    # notSettled ulta hai — settled good-head hai, pending-head
+    # nahi, woh settled parivar me hi rehta hai.
+    pending_head = bool(tset & {"pending", "outstanding",
+                                "unresolved", "awaiting",
+                                "deferred", "waiting", "queued",
+                                "unfinished", "incomplete",
+                                "active", "running", "busy",
+                                "live", "hung", "stalled"})
+    if pending_head and negation and not double_neg and \
+            "settled" not in tset:
         return "negated", tokens
     # Bad-state aakaar: timedOut, memory/heap/ram+exceeded/exhausted/
     # overflow/full — value sach (_value_has_evidence) faisla karega,
@@ -721,19 +1093,47 @@ def _classify_key(key):
     # quota) wala naam seema hai, asal haalat nahi — config parivar.
     # Par exceeded/reached/hit/remaining/left asal ghatna hai, use
     # chhoot nahi (maxPendingExceeded saboot hi rahega).
+    # Fix14: bound varg me cap/allowance bhi (pendingCap/
+    # pendingAllowance seema hai, overblock nahi).
     bound = bool(tset & {"max", "maximum", "limit", "limits",
                          "threshold", "allowed", "budget",
-                         "ceiling", "quota"})
-    actual = bool(tset & {"exceeded", "reached", "hit", "occurred",
-                          "remaining", "left"})
+                         "ceiling", "quota", "cap", "allowance"})
+    # Asal-ghatna aakaar se: event-noun ya -ed participle token
+    # (exhausted/depleted/breached/drained/saturated/trimmed...)
+    # config chhoot kaat deta hai. allowed/enabled/configured
+    # jaise config-shabd chhoot me hain. Good-completion -ed
+    # (loaded/resolved) ghatna-bad nahi, goodstate hai (neeche).
+    _ed_exempt = {"allowed", "enabled", "disabled", "configured",
+                  "defined", "specified", "seeded"}
+    event = bool(tset & {"exceeded", "reached", "hit", "occurred",
+                         "remaining", "left", "overflow", "breach",
+                         "exhaustion", "depletion", "saturation",
+                         "full", "missed", "dropped", "expired"}) or \
+        any(len(t) >= 5 and t.endswith("ed") and
+            not t.endswith("eed") and t not in _ed_exempt and
+            _predicate_class(t) in ("bad", "unknown")
+            for t in tokens)
+    actual = event
     if "truncated" in tset or "truncation" in tset:
-        if tset & {"length", "size"} or (bound and not actual):
+        # Config roop sirf seema-aakaar: truncationLimit/
+        # maxTruncation/truncatedLength. resultTruncatedForOutputCap
+        # jaisa ghatna-naam config nahi, kata saboot hai.
+        config_shape = tset <= {"truncated", "truncation", "length",
+                                "size", "byte", "bytes", "limit",
+                                "max", "maximum", "threshold",
+                                "allowance", "quota", "budget",
+                                "ceiling", "allowed", "cap"}
+        if config_shape and (tset & {"length", "size"} or bound):
             return "config", tokens
         return "truncated", tokens
     if "timeouts" in raw or ("cap" in tset and "hit" in tset) or \
             ("timeout" in tset and
              tset & {"count", "total", "hit", "occurred"}):
         return "counter", tokens
+    # Bound + asal ghatna = saboot parivar, value faisla karega
+    # (pendingQuotaExhausted:true saboot, :false saaf).
+    if bound and event:
+        return "error", tokens
     subject = bool(tset & {"timer", "async", "callback", "task",
                            "job", "promise", "work", "operation",
                            "listener", "request"})
@@ -758,6 +1158,30 @@ def _classify_key(key):
                                                "remaining", "left"}:
             return "config", tokens
         return "settled", tokens
+    # Vishay + ghatna-predicate naam (workerVanished/entriesDropped)
+    # saboot parivar; vishay + good-completion (pageLoaded/
+    # promiseResolved) goodstate: true saaf, false saboot. Akela
+    # skipped/seeded vishay bina hai, unknown hi rehta hai.
+    # Fix15: vishay suchi hata — anjaan vishay + ghatna-predicate
+    # (rasterizerShattered) saboot parivar, anjaan vishay +
+    # good-completion (uplinkEstablished, bannerDisplayed)
+    # goodstate hai. Benign-event predicate (photoCropped,
+    # itemsSkipped, panelHidden) aur config/bound aakaar chhoot.
+    # Akela bad/anjaan predicate naam (shattered:true) bhi saboot
+    # parivar hai, value faisla karta hai.
+    event_pred = any(
+        _predicate_class(t) in ("bad", "unknown") and
+        t not in _BENIGN_EVENT and
+        t not in ("allowed", "enabled", "disabled", "configured",
+                  "defined", "specified", "seeded")
+        for t in tokens)
+    if event_pred and not errorish and not config_token and \
+            not bound_token:
+        return "error", tokens
+    if len(tokens) >= 2 and good_token and \
+            not (tset & {"status", "state"}) and not bound_token \
+            and not config_token:
+        return "goodstate", tokens
     if errorish and tset & {"status", "state"}:
         return "error", tokens
     if tset & {"status", "state"} and len(tokens) <= 3:
@@ -770,7 +1194,7 @@ def _classify_key(key):
                    "setting", "enabled", "disabled", "mode", "max",
                    "maximum", "limit", "allowed", "threshold",
                    "rate", "ratio", "percent", "budget", "ceiling",
-                   "quota"}:
+                   "quota", "cap", "allowance"}:
             return "config", tokens
         return "error", tokens
     return None, tokens
@@ -845,6 +1269,25 @@ def _negated_evidence(tokens, v):
     return False
 
 
+def _good_evidence(tokens, v):
+    """Goodstate-naam (pageLoaded/promiseResolved) ka sach: true
+    saaf, false/0 saboot (kaam hua hi nahi), string dava grammar
+    se, khaali/null saaf."""
+    if v is None or v is True:
+        return False
+    if v is False:
+        return True
+    if isinstance(v, (int, float)):
+        return v <= 0
+    if isinstance(v, str):
+        if _norm_words(v) in ("false", "no", "0"):
+            return True
+        return _unknown_value_verdict(v, bare=False) is not None
+    if isinstance(v, (list, dict)):
+        return _value_has_evidence(v)
+    return False
+
+
 def _status_verdict(v):
     """Status/state field ka value-arth: ok/success/ready benign,
     error/failed/timeout/hang/killed/memory/denied saboot,
@@ -867,13 +1310,15 @@ def _status_verdict(v):
     got = _unknown_str_verdict(v)
     if got:
         return got
-    words = _norm_words(v).split()
+    words = [_singular(w) for w in _norm_words(v).split()]
     if len(words) > 3:
         return None
     wset = set(words)
     if wset <= {"ok", "success", "successful", "ready", "complete",
                 "completed", "done", "idle", "settled", "clean",
-                "passed", "pass", "good", "fine", "normal"}:
+                "passed", "pass", "good", "fine", "normal",
+                "healthy", "online", "live", "alive", "working",
+                "active", "available", "responsive"}:
         return None
     if wset & {"timeout", "timed"}:
         return ("timeout", "timeout")
@@ -908,22 +1353,32 @@ def _unknown_value_verdict(v, depth=0, bare=True):
     "error") chhoot, par subject+bad-state/marker bhes nahi."""
     # Iterative scan: gehrai recursion-seema se na ruke; node
     # budget paar ho to fail-closed evidence-shape, chup nahi.
-    stack = [(v, depth)]
+    stack = [(v, depth, bare)]
     seen = 0
     while stack:
-        cur, d = stack.pop()
+        cur, d, cur_bare = stack.pop()
         seen += 1
         if seen > 200_000 or d > 2000:
             return ("error", "evidence-shape")
         if isinstance(cur, list):
-            stack.extend((e, d + 1) for e in cur)
+            stack.extend((e, d + 1, cur_bare) for e in cur)
             continue
         if isinstance(cur, dict):
-            stack.extend((e, d + 1) for e in cur.values())
+            # Nested key ka parivar gehrai par bhi barkarar: unknown
+            # parent (meta) ke andar config/negated/goodstate/status
+            # key ka akela enum-shabd (errorMode:"error") overblock
+            # nahi, par subject+bad-state bhes bare=False se bhi
+            # pakda jata hai. Anjaan key par bare jaari.
+            for k, e in cur.items():
+                kind, _ = _classify_key(k)
+                child_bare = False if kind in (
+                    "config", "negated", "goodstate", "status") \
+                    else cur_bare
+                stack.append((e, d + 1, child_bare))
             continue
         if not isinstance(cur, str) or _is_blank(cur):
             continue
-        got = _unknown_str_verdict(cur, bare)
+        got = _unknown_str_verdict(cur, cur_bare)
         if got:
             return got
     return None
@@ -935,97 +1390,10 @@ def _unknown_str_verdict(v, bare=True):
         return marker
     if _is_oom_text(v):
         return ("memory", "heap-out-of-memory")
-    words = _expand_words(_norm_words(v).split())
-    # Plural ek-roop taaki errors/failures bhi parivar me aaye.
-    words = [_PLURAL.get(w, w) for w in words]
-    if not words or len(words) > 6:
-        return None
-    wset = set(words)
-    # Negation/saaf roop saboot nahi: no/not/never/without/free/
-    # cleared/ok/ready/done aadi ho to phrase saaf hai.
-    if wset & {"no", "not", "never", "without", "non", "none",
-               "zero", "free", "less", "cleared", "clean", "ok",
-               "success", "successful", "ready", "done",
-               "complete", "completed", "settled", "idle",
-               "passed", "pass", "good", "fine", "normal",
-               "loaded", "healthy"}:
-        return None
-    bad = {"error", "failure", "exception", "rejection", "failed",
-           "failing", "crashed", "crash", "denied", "aborted",
-           "fatal", "uncaught", "unhandled", "killed",
-           "terminated", "hung", "hang", "stalled", "stall",
-           "timeout", "overflow", "broken", "unhealthy", "fault",
-           "issue", "problem", "rejected", "errored", "died",
-           "cancelled", "canceled", "disconnected", "unreachable",
-           "unavailable", "closed", "expired", "wrong"}
-    pending_bad = {"pending", "unsettled", "unresolved",
-                   "outstanding", "awaiting", "deferred",
-                   "waiting", "queued", "running", "loading",
-                   "incomplete", "unfinished", "busy",
-                   "processing", "progress"}
-    subject = {"script", "callback", "async", "timer", "listener",
-               "worker", "page", "js", "runtime", "execution",
-               "promise", "operation", "task", "job", "request",
-               "response", "snapshot", "dom", "process", "run",
-               "load", "navigation", "render", "rendering",
-               "connection", "work", "something", "anything",
-               "it", "this", "that", "loading", "waiting",
-               "session"}
-    aux = {"the", "a", "an", "was", "is", "were", "are", "has",
-           "have", "been", "be", "got", "occurred", "unknown",
-           "still", "currently", "remain", "remains", "remained",
-           "in", "of", "out", "timed", "time", "deadline",
-           "exceeded", "expired", "elapsed", "passed", "missed",
-           "took", "too", "long", "load", "loading", "wall",
-           "clock", "stack", "call", "log", "output", "code",
-           "input", "payload", "size", "limit", "cap", "data",
-           "result", "body", "text", "html", "memory", "heap",
-           "ram", "full", "exhausted", "severe", "critical",
-           "high", "attempt", "again", "now", "to", "for",
-           "with", "after", "before", "during", "while", "at",
-           "on", "by", "from", "unexpectedly", "suddenly",
-           "just", "went", "off", "cut", "cropped", "clipped",
-           "shortened"}
-    allowed = bad | pending_bad | subject | aux
-    if not wset <= allowed:
-        return None
+    words = [_singular(w) for w in
+             _expand_words(_norm_words(v).split())]
+    return _assertion_verdict(words, bare)
 
-    def label():
-        if wset & {"killed", "terminated"}:
-            return ("killed", "killed")
-        if wset & {"hang", "hung", "stalled", "stall"}:
-            return ("hang", "callback-timeout")
-        if wset & {"timeout", "timed"}:
-            return ("timeout", "timeout")
-        if wset & pending_bad and not (wset & bad):
-            return ("error", "unsettled-async")
-        return ("error", "callback-error")
-
-    # Subject + bad-state (worker killed, tasks still pending,
-    # page crashed): kram/aux jo bhi ho, concept joda saboot hai.
-    # Vishay aur bad-state alag shabd ho (akela "loading" label
-    # benign, "error while loading" saboot).
-    if ((wset & subject) - pending_bad or
-            (wset & subject & pending_bad and wset & bad)) and \
-            wset & (bad | pending_bad):
-        return label()
-    # Still/currently/remain + pending-bad (still running).
-    if wset & {"still", "currently", "remain", "remains",
-               "remained"} and wset & (bad | pending_bad):
-        return label()
-    # Bare bad phrase (error / failed / pending / uncaught
-    # exception): saare shabd bad/pending parivar me.
-    if bare and len(words) <= 4 and wset & bad and \
-            wset <= (bad | {"pending", "unsettled", "unresolved",
-                            "outstanding", "awaiting",
-                            "deferred", "occurred", "unknown",
-                            "again", "now", "still", "currently"}):
-        return label()
-    if bare and len(words) <= 4 and \
-            wset <= {"pending", "unsettled", "unresolved",
-                     "outstanding", "awaiting", "deferred"}:
-        return label()
-    return None
 
 def _scan_evidence(obj):
     """Dom/top structural saboot ek jad se: iterative scan, context
@@ -1117,6 +1485,11 @@ def _scan_evidence(obj):
                                    verdict[0], 41)
                         candidates.append((pri, verdict[0],
                                            verdict[1]))
+                if isinstance(v, (dict, list)):
+                    stack.append((v, "generic", depth + 1))
+            elif kind == "goodstate":
+                if _good_evidence(tokens, v):
+                    candidates.append((40, "error", "callback-error"))
                 if isinstance(v, (dict, list)):
                     stack.append((v, "generic", depth + 1))
             elif kind == "status":

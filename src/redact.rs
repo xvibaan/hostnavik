@@ -111,6 +111,21 @@
 //!    me akela `:`/`;`/`@`/`&` URL-context nahi hai (`nagar:jaipur`
 //!    jaisa key:value log aam format hai); URL-context ke liye
 //!    asal URL nishan (`/ ? #`, host-dot, userinfo-`@` aadi) chahiye.
+//! 12. Fix14/15 (fix13 verifier FAIL ki jad): canonical roop sirf
+//!    literal text par tha, decoded akshar par nahi — isliye
+//!    encoded fullwidth/small-form introducer (`&#xff06;naam;`,
+//!    `&#xfe60;naam&#xfe54;`, `&#xff05;3A`) agli parat me
+//!    introducer nahi mana jata tha aur leak tha. Ab har
+//!    decoded akshar canonical hota hai (fullwidth/small-form
+//!    `&`/`%`/`\`/`;`/`#`/`:`/`.` aadi ASCII roop me), chahe
+//!    woh kisi bhi parat se aaya ho. Bina-semicolon ajnabi
+//!    naam (`&qwzxplk` agle token akshar se juda) bhi separator
+//!    unit hai: naam ke har prefix par placeholder arth hai,
+//!    matcher peeche-hat kar sahi ant chunta hai. Naam-parser
+//!    bindu/colon par nahi rukta: `&...;` body me whitespace/
+//!    `&`/`;` chhod kar koi bhi akshar (bindu, colon, slash,
+//!    `%`, `#` aadi) ho to bhi placeholder arth hai — jad
+//!    niyam hai, naam-suchi nahi.
 
 use crate::net::url::{Host, Url};
 
@@ -365,12 +380,31 @@ fn tukda_shabd(t: &str) -> bool {
     t.chars().count() >= 3 && t.chars().all(|c| c.is_alphabetic() && !c.is_ascii())
 }
 
-/// Saare tukde benign aur kam se kam ek shabd-tukda: composite
+/// Version tukda hai kya: `v10`, `css3`, `api2` — akshar-hissa
+/// `v` ya aam/chhota shabd, peeche 1-2 ank. Aisa tukda akele
+/// token-tukda ho sakta hai (chuninda jod me chuna jaata
+/// rahega), par shabd ke saath composite me benign hai:
+/// `api/v10/docs` ka `apiv10` joda token nahi hai.
+fn version_tukda(t: &str) -> bool {
+    let alpha_len = t.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    if alpha_len == 0 || alpha_len == t.chars().count() {
+        return false;
+    }
+    let (alpha, ank) = t.split_at(alpha_len);
+    ank.chars().count() <= 2
+        && ank.chars().all(|c| c.is_ascii_digit())
+        && (alpha.eq_ignore_ascii_case("v")
+            || AAM_SHABD.contains(&alpha.to_ascii_lowercase().as_str())
+            || CHHOTA_SHABD.contains(&alpha.to_ascii_lowercase().as_str()))
+}
+
+/// Saare tukde benign (ya version tukda) aur kam se kam ek
+/// shabd-tukda: composite
 /// benign hai (`lang=hindi`, `search/home`, `nagar:jaipur`,
 /// `page=2`, `www.jaipur.example`), separator chahe jo ho.
 fn benign_composite(tukde: &[&str]) -> bool {
     !tukde.is_empty()
-        && tukde.iter().all(|t| tukda_benign(t))
+        && tukde.iter().all(|t| tukda_benign(t) || version_tukda(t))
         && tukde.iter().any(|t| tukda_shabd(t))
 }
 
@@ -441,6 +475,22 @@ fn classify(s: &str) -> Option<bool> {
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
     let has_alpha = s.chars().any(|c| c.is_alphabetic());
     if has_digit && has_alpha {
+        // Aam shabd + chhota ank-suffix version tukda hai
+        // (`css3`, `html5`, `api2`, `page2`): sirf URL-context
+        // me katega, bare log barkarar. Token tukda (`k7m4`,
+        // `ab12cd`) is aakaar ka nahi hota — ank beech me ya
+        // akshar-hissa aam shabd nahi hota.
+        let alpha_len = s.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+        let (alpha_hissa, ank_hissa) = s.split_at(alpha_len);
+        if alpha_len >= 2
+            && !ank_hissa.is_empty()
+            && ank_hissa.chars().count() <= 2
+            && ank_hissa.chars().all(|c| c.is_ascii_digit())
+            && (AAM_SHABD.contains(&alpha_hissa.to_ascii_lowercase().as_str())
+                || CHHOTA_SHABD.contains(&alpha_hissa.to_ascii_lowercase().as_str()))
+        {
+            return Some(false);
+        }
         // 4+ akshar ank+akshar (`ab12cd`, `a1b2c`, `AB12C`): yahi
         // fix10 verifier wala 6/5-akshar token hai. Bare, har case.
         return Some(true);
@@ -467,10 +517,13 @@ fn classify(s: &str) -> Option<bool> {
         }
         prev_upper = Some(up);
     }
-    if transitions >= 2 {
+    let lower = s.to_ascii_lowercase();
+    if transitions >= 3
+        || (transitions == 2
+            && !(s.chars().all(|c| c.is_ascii_alphabetic()) && bolne_jaisa(&lower)))
+    {
         return Some(true);
     }
-    let lower = s.to_ascii_lowercase();
     let alpha_only = s.chars().all(|c| c.is_ascii_alphabetic());
     if alpha_only {
         if AAM_SHABD.contains(&lower.as_str())
@@ -610,6 +663,65 @@ fn canonical_escape_special(text: &str, pos: usize) -> Option<(char, usize)> {
     None
 }
 
+/// Dohari-parat entity ka decoded akshar: decoded `&` ke baad
+/// numeric entity (`#58;`, `#x3a;`, lambi zero-kadi) ho to woh
+/// akshar, naam entity ho to separator (ajnabi naam bhi), aur
+/// `amp;` ke baad ek aur entity ho to usi niyam se andar wala
+/// akshar (tehari parat bhi wahi jad hai, alag suchi nahi).
+/// Fix14: pehle sirf naam-entity band tha, numeric dohari
+/// (`&amp;#58;`) me `58` tukda ban kar joda leak hota tha.
+fn dohari_entity_char(text: &str, pos: usize, depth: usize) -> Option<(char, usize)> {
+    if depth > 5 || pos >= text.len() {
+        return None;
+    }
+    let b = text.as_bytes();
+    if b[pos] == b'#' {
+        let (hex, body_start) = if pos + 1 < b.len() && matches!(b[pos + 1], b'x' | b'X') {
+            (true, pos + 2)
+        } else {
+            (false, pos + 1)
+        };
+        let mut end = body_start;
+        while end < b.len()
+            && end - body_start < 64
+            && if hex { b[end].is_ascii_hexdigit() } else { b[end].is_ascii_digit() }
+        {
+            end += 1;
+        }
+        if end == body_start {
+            return None;
+        }
+        let body = &text[body_start..end];
+        let trimmed = body.trim_start_matches('0');
+        let code = if trimmed.is_empty() {
+            0
+        } else if hex {
+            u32::from_str_radix(trimmed, 16).ok()?
+        } else {
+            trimmed.parse::<u32>().ok()?
+        };
+        let end = if end < b.len() && b[end] == b';' { end + 1 } else { end };
+        return char::from_u32(code).map(|c| (c, end));
+    }
+    // `amp;`/`amp` ke baad andar wali entity: ek parat aur kholo.
+    let rest = text.get(pos..)?.to_ascii_lowercase();
+    for amp in ["amp;", "amp"] {
+        if rest.starts_with(amp) {
+            let after = pos + amp.len();
+            if amp == "amp" && after < b.len() && b[after].is_ascii_alphanumeric() {
+                continue;
+            }
+            if let Some(found) = dohari_entity_char(text, after, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(end) = naam_semi_end(text, pos).or_else(|| legacy_naam_end(text, pos)) {
+        return Some((':', end));
+    }
+    None
+}
+
 /// URL piece ka canonical roop (fix13): har separator/escape
 /// ek hi `:` separator ban jata hai, alphanumeric akshar decoded
 /// roop me rehta hai. Percent parat, JSON/JS escape, HTML entity
@@ -618,7 +730,18 @@ fn canonical_escape_special(text: &str, pos: usize) -> Option<(char, usize)> {
 /// andar struct separator ho ya encoded separator, tukde wahi
 /// nikalte hain. Ye sirf URL taraf ka canonical hai; log taraf
 /// matcher pehle se har roop pehchanta hai.
+
+fn fold_fullwidth(c: char) -> char {
+    match c {
+        '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x41).unwrap_or(c),
+        '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c),
+        '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c),
+        _ => c,
+    }
+}
+
 fn canonical_piece(raw: &str) -> String {
+    let mut cache = DecodeCache::default();
     let b = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
@@ -628,15 +751,15 @@ fn canonical_piece(raw: &str) -> String {
         // ho to poora ek separator hai. Ye jaanch any-named se
         // pehle hai, warna `&amp;` akela separator ban kar andar
         if matches!(b[i], b'%' | b'\\' | b'&') {
-            let dohari = escape_decoded(raw, i)
-                .into_iter()
-                .filter(|(c, end)| *c == '&' && *end > i)
-                .filter_map(|(_, end)| {
-                    naam_semi_end(raw, end).or_else(|| legacy_naam_end(raw, end))
-                })
-                .max();
-            if let Some(end) = dohari {
-                out.push(':');
+            let dohari = escape_decoded(raw, i, &mut cache)
+                .iter()
+                .copied()
+                .filter(|(c, end, _)| *c == '&' && *end > i)
+                .filter_map(|(_, end, _)| dohari_entity_char(raw, end, 0))
+                .max_by_key(|(_, end)| *end);
+            if let Some((c, end)) = dohari {
+                let c = fold_fullwidth(c);
+                out.push(if c.is_alphanumeric() { c } else { ':' });
                 i = end;
                 continue;
             }
@@ -660,19 +783,19 @@ fn canonical_piece(raw: &str) -> String {
             continue;
         }
         if matches!(b[i], b'%' | b'\\' | b'&') {
-            let best = escape_decoded(raw, i)
-                .into_iter()
-                .filter(|(_, end)| *end > i)
-                .max_by_key(|(c, end)| (*end, c.is_alphanumeric()));
-            if let Some((c, end)) = best {
+            let best = escape_decoded(raw, i, &mut cache)
+                .iter()
+                .copied()
+                .filter(|(_, end, _)| *end > i)
+                .max_by_key(|(c, end, _)| (*end, c.is_alphanumeric()));
+            if let Some((c, end, _)) = best {
                 // Dohari parat me ajnabi named entity: decoded
                 // `&` ke baad `naam;` ho to poora separator hai
                 // (`&amp;verbar;`, `%26verbar%3B`).
                 if c == '&' {
-                    if let Some(named_end) =
-                        naam_semi_end(raw, end).or_else(|| legacy_naam_end(raw, end))
-                    {
-                        out.push(':');
+                    if let Some((dc, named_end)) = dohari_entity_char(raw, end, 0) {
+                        let dc = fold_fullwidth(dc);
+                        out.push(if dc.is_alphanumeric() { dc } else { ':' });
                         i = named_end;
                         continue;
                     }
@@ -690,87 +813,183 @@ fn canonical_piece(raw: &str) -> String {
     out
 }
 
-/// Lagatar tukdo ke canonical joda-kram strong piece banao
-/// (fix13): token structural seema paar karke kata ho
-/// (`?x=m8&k3&x7`, `/p/m8/k3/x7`, host label, userinfo) to
-/// beech wala kram alag piece hai, isliye log me joda/dusra-
-/// separator roop band hai. Benign kram nahi banta: saare tukde
-/// benign hon, ya beech me 4+ akshar ka aam shabd ho
-/// (`products/ab12cd` me token tukda akele hi band hai, aam
-/// shabd ko saath kaatna overblock hota), to kram chhod diya
-/// jata hai; aam shabd ke saath kam se kam do token-tukde hon
-/// tabhi poora kram banta hai (`search/r7/t2`), ek akela
-/// version-jaisa tukda (`v2/api/users`) benign kram nahi kaatta.
-/// Kaam seemit hai: tukda-khidki aur kul piece cap.
-fn add_canonical_subsequences(groups: &[&str], pieces: &mut Vec<Piece>) {
-    let mut tukde: Vec<String> = Vec::new();
-    for g in groups {
-        for t in canonical_piece(g).split(':') {
-            if !t.is_empty() {
-                tukde.push(t.to_string());
-            }
-        }
+/// Raw hisse ke canonical tukde: separator/escape canonical
+/// karke `:` par todo. Har stream (poora URL, sirf value, sirf
+/// key) yahi tukde khaata hai, isliye encoding roop stream ke
+/// hisab se alag nahi ho sakta.
+fn tukde_of(raw: &str) -> Vec<String> {
+    canonical_piece(raw)
+        .split(':')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Chune hue tukdo ka joda strong piece bane kya — ek hi
+/// benign kasauti har stream par (fix13 niyam, fix14 me stream
+/// badhe hain niyam nahi): benign composite nahi, aam shabd ke
+/// saath kam se kam do token-tukde, chhota joda tabhi jab
+/// tukde akela-akshar hon ya do token-tukde hon.
+fn joda_piece_bane(tukde: &[&str]) -> Option<String> {
+    if tukde.len() < 2 || benign_composite(tukde) {
+        return None;
     }
+    let joda: String = tukde.concat();
+    let joda_len = joda.chars().count();
+    if !(4..=96).contains(&joda_len) {
+        return None;
+    }
+    let non_benign = tukde.iter().filter(|t| !tukda_benign(t)).count();
+    let all_single = tukde.iter().all(|t| t.chars().count() == 1);
+    let has_word4 = tukde
+        .iter()
+        .any(|t| t.chars().count() >= 4 && tukda_shabd(t));
+    let bada_shabd = tukde.iter().any(|t| {
+        t.chars().count() >= 4 && t.chars().all(|c| c.is_ascii_uppercase())
+    });
+    let strong_tukda = tukde.iter().any(|t| classify(t) == Some(true));
+    if has_word4 && non_benign < 2 && !(bada_shabd && strong_tukda) {
+        return None;
+    }
+    if non_benign < 2 && joda_len < 6 && !all_single {
+        return None;
+    }
+    if classify(&joda) == Some(true) {
+        Some(joda)
+    } else {
+        None
+    }
+}
+
+fn joda_piece_dalo(tukde: &[&str], pieces: &mut Vec<Piece>, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    if let Some(joda) = joda_piece_bane(tukde) {
+        pieces.push(Piece {
+            chars: joda.chars().collect(),
+            strong: true,
+        });
+        *budget -= 1;
+    }
+    *budget > 0
+}
+
+fn add_tukde_windows(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut usize) {
     if tukde.len() < 2 {
         return;
     }
-    let mut budget = 2048usize;
     for start in 0..tukde.len() {
-        let mut joda = String::new();
-        let mut frag_refs: Vec<&str> = Vec::new();
-        let mut non_benign = 0usize;
-        let mut all_single = true;
-        let mut has_word4 = false;
-        let mut bada_shabd = false;
-        let mut strong_tukda = false;
+        let mut joda_len = 0usize;
         for end in start..tukde.len().min(start + 24) {
-            let t = &tukde[end];
-            joda.push_str(t);
-            frag_refs.push(t.as_str());
-            if !tukda_benign(t) {
-                non_benign += 1;
-            }
-            if t.chars().count() > 1 {
-                all_single = false;
-            }
-            let joda_len = joda.chars().count();
+            joda_len += tukde[end].chars().count();
             if joda_len > 96 {
                 break;
-            }
-            if t.chars().count() >= 4 && tukda_shabd(t) {
-                has_word4 = true;
-            }
-            if t.chars().count() >= 4 && t.chars().all(|c| c.is_ascii_uppercase()) {
-                bada_shabd = true;
-            }
-            if classify(t) == Some(true) {
-                strong_tukda = true;
             }
             if end == start || joda_len < 4 {
                 continue;
             }
-            if benign_composite(&frag_refs) {
-                continue;
+            let frag_refs: Vec<&str> =
+                tukde[start..=end].iter().map(|t| t.as_str()).collect();
+            if !joda_piece_dalo(&frag_refs, pieces, budget) {
+                return;
             }
-            // Aam shabd wala kram tabhi, jab saath me kam se kam
-            // do token-tukde hon; warna token tukda akele band
-            // hai aur aam shabd kaatna overblock hota.
-            if has_word4 && non_benign < 2 && !(bada_shabd && strong_tukda) {
-                continue;
+        }
+    }
+}
+
+/// Beech wala filler/key chhod kar token-tukdo ka chuninda jod
+/// (fix14): `/q4/nagar/w8/z3`, `?a=q4&nagar=jaipur&b=w8&c=z3`,
+/// path ke baad query ka pehla tukda (`/q4/w8?z3=x9` me `z3`
+/// ke baad ka `x9` token ka hissa nahi hai). Chune hue tukde
+/// saare token-jaise (non-benign) hote hain; beech me chhode
+/// tukde seemit hain (ek gap 6 tak, kul 12 tak, chune 12 tak,
+/// span 32 tak) aur khoj node-budget se bandhi hai taaki
+/// crafted lamba URL kaam na phula de. Benign shabd chuna
+/// nahi jata, isliye aam slug/version kram isse nahi katta;
+/// chuna joda bhi wahi benign kasauti (`joda_piece_bane`)
+/// paar karta hai.
+fn add_skip_subsequences(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut usize) {
+    fn dfs(
+        tukde: &[String],
+        pos: usize,
+        start: usize,
+        chune: &mut Vec<usize>,
+        gap: usize,
+        kul_chhode: usize,
+        joda_len: usize,
+        pieces: &mut Vec<Piece>,
+        budget: &mut usize,
+        node_budget: &mut usize,
+    ) {
+        if *node_budget == 0 || *budget == 0 {
+            return;
+        }
+        *node_budget -= 1;
+        if chune.len() >= 2 && joda_len >= 4 {
+            let refs: Vec<&str> = chune.iter().map(|&i| tukde[i].as_str()).collect();
+            if !joda_piece_dalo(&refs, pieces, budget) {
+                return;
             }
-            if non_benign < 2 && joda_len < 6 && !all_single {
-                continue;
+        }
+        if pos >= tukde.len() || pos - start >= 32 || chune.len() >= 12 {
+            return;
+        }
+        // Pehle chuno (lagatar kram pehle mile), phir chhodo.
+        if !tukda_benign(&tukde[pos]) {
+            let naya_len = joda_len + tukde[pos].chars().count();
+            if naya_len <= 96 {
+                chune.push(pos);
+                dfs(
+                    tukde,
+                    pos + 1,
+                    start,
+                    chune,
+                    0,
+                    kul_chhode,
+                    naya_len,
+                    pieces,
+                    budget,
+                    node_budget,
+                );
+                chune.pop();
             }
-            if classify(&joda) == Some(true) {
-                pieces.push(Piece {
-                    chars: joda.chars().collect(),
-                    strong: true,
-                });
-                budget -= 1;
-                if budget == 0 {
-                    return;
-                }
-            }
+        }
+        if !chune.is_empty() && gap < 6 && kul_chhode < 12 {
+            dfs(
+                tukde,
+                pos + 1,
+                start,
+                chune,
+                gap + 1,
+                kul_chhode + 1,
+                joda_len,
+                pieces,
+                budget,
+                node_budget,
+            );
+        }
+    }
+    let mut node_budget = 20000usize;
+    for start in 0..tukde.len() {
+        if tukda_benign(&tukde[start]) {
+            continue;
+        }
+        let mut chune: Vec<usize> = Vec::new();
+        dfs(
+            tukde,
+            start,
+            start,
+            &mut chune,
+            0,
+            0,
+            0,
+            pieces,
+            budget,
+            &mut node_budget,
+        );
+        if node_budget == 0 || *budget == 0 {
+            return;
         }
     }
 }
@@ -867,11 +1086,42 @@ fn char_eq_ci(a: char, b: char) -> bool {
     a == b || a.to_lowercase().eq(b.to_lowercase())
 }
 
-fn fold_fullwidth(c: char) -> char {
+/// Canonical akshar roop (fix14 jad): fullwidth ASCII
+/// (U+FF01–U+FF5E, `＆`/`％`/`＼`/`；`/`：`/`．`/`ｑ` samet),
+/// small-form (U+FE50–U+FE6B, `﹠`/`﹪`/`﹨`/`﹔`/`﹕`/`﹟`
+/// samet) aur ideographic space — sab apne ASCII roop me.
+/// Ye niyam literal text par bhi lagta hai aur har decoded
+/// akshar par bhi (neeche `escape_decoded_depth` ant me),
+/// isliye encoded fullwidth/small-form introducer agli parat
+/// me wahi introducer hai jo literal wala hai. Sirf literal
+/// par canonical karna hi fix13 verifier wala leak tha.
+fn canonical_char(c: char) -> char {
     match c {
-        '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x41).unwrap_or(c),
-        '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c),
-        '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c),
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
+        '\u{3000}' => ' ',
+        '\u{fe50}' | '\u{fe51}' => ',',
+        '\u{fe52}' => '.',
+        '\u{fe54}' => ';',
+        '\u{fe55}' => ':',
+        '\u{fe56}' => '?',
+        '\u{fe57}' => '!',
+        '\u{fe58}' => '\u{2014}',
+        '\u{fe59}' => '(',
+        '\u{fe5a}' => ')',
+        '\u{fe5b}' => '{',
+        '\u{fe5c}' => '}',
+        '\u{fe5f}' => '#',
+        '\u{fe60}' => '&',
+        '\u{fe61}' => '*',
+        '\u{fe62}' => '+',
+        '\u{fe63}' => '-',
+        '\u{fe64}' => '<',
+        '\u{fe65}' => '>',
+        '\u{fe66}' => '=',
+        '\u{fe68}' => '\\',
+        '\u{fe69}' => '$',
+        '\u{fe6a}' => '%',
+        '\u{fe6b}' => '@',
         _ => c,
     }
 }
@@ -906,8 +1156,33 @@ fn fold_fullwidth(c: char) -> char {
 /// hain (`\723` = `\72`+`3` bhi, `&#585` = `&#58`+`5` bhi),
 /// matcher peeche-hat kar sahi wala chunta hai — lalchi parse
 /// kinara band hai. Parat gehrai seema 8 hai.
-fn escape_decoded(text: &str, pos: usize) -> Vec<(char, usize)> {
-    escape_decoded_depth(text, pos, 0)
+/// Ek decoded arth: (akshar, ant-sthan, poora-unit-ant hai kya).
+/// `poora=false` sirf bina-semicolon naam ka prefix placeholder
+/// hai: separator unit arth hai, par naam-body ke beech me
+/// akshar-badal nahi hai. Ye farak jad hai (fix14 crafted naap):
+/// prefix placeholder se naam aage badhne par `&qwzxplk&qwzxplk…`
+/// kadi me har entity agli entity ke andar ghus kar parse
+/// combinatorial phul jata tha (crafted test atka). Poori unit
+/// ka placeholder (`&a&amp;b;`, `&a%FFb;`) naam ke beech akshar
+/// hai, woh aage badhta hai — arth wahi, kaam seemit.
+type Arth = (char, usize, bool);
+
+/// Decoder cache (fix14 finisher): ek scrub call ke andar
+/// (sthan, gehrai) ka decoded/body/digit/unit arth ek hi
+/// baar banta hai. Bina cache ke double-percent fullwidth
+/// (`%25EF%25BC%2586naam%25EF%25BC%259B`) par har `%` sthan
+/// se poora parse dobara banta tha — 45 sekand naapa gaya
+/// (crafted dheemapan = rok). Arth wahi hai, kaam seemit.
+#[derive(Default)]
+struct DecodeCache {
+    escape: std::collections::HashMap<(usize, usize), std::rc::Rc<Vec<Arth>>>,
+    body: std::collections::HashMap<(u8, usize, usize), std::rc::Rc<Vec<Arth>>>,
+    digit: std::collections::HashMap<(usize, usize, u32), std::rc::Rc<Vec<(usize, u32, usize)>>>,
+    unit: std::collections::HashMap<(usize, usize), std::rc::Rc<Vec<Arth>>>,
+}
+
+fn escape_decoded(text: &str, pos: usize, cache: &mut DecodeCache) -> std::rc::Rc<Vec<Arth>> {
+    std::rc::Rc::new(escape_decoded_depth(text, pos, 0, cache))
 }
 
 /// Parat gehrai seema: isse gehri encoding ghoshit seema hai
@@ -918,9 +1193,39 @@ const MAX_PARAT: usize = 8;
 /// hai, token akshar nahi. Fail-closed arth yahi hai.
 const PLACEHOLDER: char = '\u{fffd}';
 
-fn push_out(out: &mut Vec<(char, usize)>, c: char, end: usize) {
-    if !out.contains(&(c, end)) {
-        out.push((c, end));
+fn push_out(out: &mut Vec<Arth>, c: char, end: usize, poora: bool) {
+    if let Some(maujood) = out.iter_mut().find(|a| a.0 == c && a.1 == end) {
+        maujood.2 |= poora;
+    } else {
+        out.push((c, end, poora));
+    }
+}
+
+/// Dedup set ke saath arth jodo; ek hi (akshar, ant) par poora
+/// arth prefix arth ko hara deta hai. Naya arth aaya ho to
+/// `true` (queue me daalne ke liye).
+fn arth_jodo(
+    out: &mut Vec<Arth>,
+    seen: &mut std::collections::HashMap<(char, usize), bool>,
+    c: char,
+    end: usize,
+    poora: bool,
+) -> bool {
+    match seen.get_mut(&(c, end)) {
+        None => {
+            seen.insert((c, end), poora);
+            out.push((c, end, poora));
+            true
+        }
+        Some(maujood) => {
+            if poora && !*maujood {
+                *maujood = true;
+                if let Some(a) = out.iter_mut().find(|a| a.0 == c && a.1 == end) {
+                    a.2 = true;
+                }
+            }
+            false
+        }
     }
 }
 
@@ -1034,9 +1339,11 @@ fn named_entity_char(naam: &str) -> Option<char> {
 }
 
 /// Bina-semicolon legacy naam (HTML niyam): `&amp`, `&copy`,
-/// `&lt` aadi semicolon bina bhi entity hain. `&colon8` jaisa
-/// roop entity nahi hai — naam agle ank se jud jata hai, ye
-/// ghoshit seema hai.
+/// `&lt` aadi semicolon bina bhi apna decoded akshar rakhte
+/// hain (introducer arth ke liye zaroori: `&amp;amp` jaisi
+/// parat). Separator arth ke liye ye suchi bandish nahi hai:
+/// fix14 se koi bhi bina-semicolon naam placeholder arth
+/// rakhta hai (`named_entity_outs`), legacy ho ya ajnabi.
 fn legacy_entity_char(naam: &str) -> Option<char> {
     Some(match naam {
         "amp" => '&',
@@ -1074,30 +1381,29 @@ fn legacy_entity_char(naam: &str) -> Option<char> {
     })
 }
 
-/// Body ka ek akshar "unit": plain akshar (fullwidth roop
-/// canonical ho kar), ya encoded roop (`%76`, `&#118;`,
-/// `\u0076`) jiska decoded akshar. Yahi unit entity/escape/
-/// percent teeno body parse chalata hai, isliye body ke andar
-/// encoding har jagah ek hi niyam se khulti hai.
-fn unit_outs(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)> {
+/// Body ka ek akshar "unit": plain akshar (fullwidth/small-form
+/// roop canonical ho kar), ya encoded roop (`%76`, `&#118;`,
+/// `\u0076`) jiska decoded akshar — woh bhi canonical
+/// (`escape_decoded_depth` ant me har decoded akshar canonical
+/// karta hai). Yahi unit entity/escape/percent teeno body
+/// parse chalata hai, isliye body ke andar encoding har jagah
+/// ek hi niyam se khulti hai.
+fn unit_outs(text: &str, pos: usize, depth: usize, cache: &mut DecodeCache) -> Vec<Arth> {
     if pos >= text.len() {
         return Vec::new();
     }
-    let c = text[pos..].chars().next().unwrap();
-    let folded = match c {
-        '\u{ff06}' => '&',
-        '\u{ff3c}' => '\\',
-        '\u{ff05}' => '%',
-        '\u{ff1b}' => ';',
-        '\u{ff03}' => '#',
-        '\u{ff5b}' => '{',
-        '\u{ff5d}' => '}',
-        _ => fold_fullwidth(c),
-    };
-    if matches!(c, '%' | '\\' | '&') || (folded != c && matches!(folded, '%' | '\\' | '&')) {
-        return escape_decoded_depth(text, pos, depth + 1);
+    if let Some(hit) = cache.unit.get(&(pos, depth)) {
+        return (**hit).clone();
     }
-    vec![(folded, pos + c.len_utf8())]
+    let c = text[pos..].chars().next().unwrap();
+    let folded = canonical_char(c);
+    let out = if matches!(folded, '%' | '\\' | '&') {
+        escape_decoded_depth(text, pos, depth + 1, cache)
+    } else {
+        vec![(folded, pos + c.len_utf8(), true)]
+    };
+    cache.unit.insert((pos, depth), std::rc::Rc::new(out.clone()));
+    out
 }
 
 /// Ank-kram ke saare pahunchne wale haal: (ant-sthan, value,
@@ -1110,7 +1416,11 @@ fn digit_states(
     pos: usize,
     depth: usize,
     base: u32,
+    cache: &mut DecodeCache,
 ) -> Vec<(usize, u32, usize)> {
+    if let Some(hit) = cache.digit.get(&(pos, depth, base)) {
+        return (**hit).clone();
+    }
     let mut states: Vec<(usize, u32, usize)> = vec![(pos, 0, 0)];
     let mut seen: std::collections::HashSet<(usize, u32, usize)> = Default::default();
     seen.insert((pos, 0, 0));
@@ -1121,7 +1431,7 @@ fn digit_states(
         if digits >= 16384 || states.len() > 20000 {
             continue;
         }
-        for (c, end) in unit_outs(text, p, depth) {
+        for (c, end, _) in unit_outs(text, p, depth, cache) {
             if let Some(d) = c.to_digit(base) {
                 let nv = value
                     .saturating_mul(base)
@@ -1135,6 +1445,9 @@ fn digit_states(
         }
     }
     states.retain(|s| s.2 > 0);
+    cache
+        .digit
+        .insert((pos, depth, base), std::rc::Rc::new(states.clone()));
     states
 }
 
@@ -1149,13 +1462,14 @@ fn digit_run_outs(
     depth: usize,
     base: u32,
     min_digits: usize,
-) -> Vec<(char, usize)> {
-    let states = digit_states(text, pos, depth, base);
+    cache: &mut DecodeCache,
+) -> Vec<Arth> {
+    let states = digit_states(text, pos, depth, base, cache);
     let max_digits = states.iter().map(|s| s.2).max().unwrap_or(0);
-    let mut out: Vec<(char, usize)> = Vec::new();
+    let mut out: Vec<Arth> = Vec::new();
     for (end, value, digits) in states {
         if digits >= min_digits && (digits <= 12 || digits + 8 > max_digits) {
-            push_out(&mut out, codepoint_char(value), end);
+            push_out(&mut out, codepoint_char(value), end, true);
         }
     }
     out
@@ -1171,10 +1485,11 @@ fn numeric_entity_outs(
     pos: usize,
     depth: usize,
     hex: bool,
-) -> Vec<(char, usize)> {
-    let states = digit_states(text, pos, depth, if hex { 16 } else { 10 });
+    cache: &mut DecodeCache,
+) -> Vec<Arth> {
+    let states = digit_states(text, pos, depth, if hex { 16 } else { 10 }, cache);
     let max_digits = states.iter().map(|s| s.2).max().unwrap_or(0);
-    let mut out: Vec<(char, usize)> = Vec::new();
+    let mut out: Vec<Arth> = Vec::new();
     for (end, value, digits) in states {
         if digits > 12 && digits + 8 <= max_digits {
             continue;
@@ -1183,56 +1498,126 @@ fn numeric_entity_outs(
         // Semicolon wala arth pehle: `&#55;` ka poora arth
         // bare prefix `&#55` se pehle aaye, warna aakhri token
         // akshar par `;` bacha reh jata hai (aadha kata).
-        for (c, semi_end) in unit_outs(text, end, depth) {
+        for (c, semi_end, _) in unit_outs(text, end, depth, cache) {
             if c == ';' {
-                push_out(&mut out, ch, semi_end);
-                push_out(&mut out, PLACEHOLDER, semi_end);
+                push_out(&mut out, ch, semi_end, true);
+                push_out(&mut out, PLACEHOLDER, semi_end, true);
             }
         }
-        push_out(&mut out, ch, end);
-        push_out(&mut out, PLACEHOLDER, end);
+        push_out(&mut out, ch, end, true);
+        push_out(&mut out, PLACEHOLDER, end, true);
     }
     out
 }
 
+/// Naam-body ka akshar chalega kya (fix14 jad): whitespace,
+/// `&` (agli entity ki shuruaat) aur `;` (ant) chhod kar
+/// koi bhi akshar — bindu, colon, slash, `+`, `=`, `@`, `#`,
+/// `%`, ank, akshar sab. `&...;` roop me token saaf padha
+/// jata hai, isliye body-akshar ki suchi banana hi leak ki
+/// jad thi; niyam fail-closed hai, suchi nahi.
+fn naam_akshar(c: char) -> bool {
+    !c.is_whitespace() && c != '&' && c != ';'
+}
+
+/// Placeholder arth se naam aage badhega kya: sirf tab jab
+/// woh poori unit ka ant ho (`Arth.2`, bina-semicolon prefix
+/// nahi) aur uske thik baad naam-akshar ya `;` ho
+/// (`&a&amp;b;`, `&a&#xfffd;b;`, `&a%FFb;` — encoded akshar
+/// naam ke beech me hai). Aage `&`/whitespace/ant ho to naam
+/// wahi rukta hai aur separator run agli unit alag se
+/// sambhalta hai (`&a&b;` do unit hai). Prefix placeholder
+/// se naam aage badhne par `&qwzxplk&qwzxplk…` kadi me har
+/// entity agli ke andar ghus kar parse combinatorial phul
+/// jata tha (crafted test atka, fix14 me naapa gaya) —
+/// separator arth prefix par barkarar hai, naam-jump nahi.
+fn placeholder_aage_chalega(text: &str, end: usize) -> bool {
+    text[end..]
+        .chars()
+        .next()
+        .is_some_and(|c| {
+            let canon = canonical_char(c);
+            naam_akshar(canon) || canon == ';'
+        })
+}
+
 /// Named entity body ka baaki hissa: pehla akshar mil chuka
-/// hai, ab naam ke akshar (plain/encoded unit) aur ant me
-/// `;` unit, ya beech me legacy naam ka arth. Naam kitna bhi
-/// lamba ho — cap sirf kaam seemit rakhne ke liye bahut upar
-/// hai aur wahan bhi `;` tak placeholder arth aata hai
-/// (fail-closed, leak nahi).
+/// hai, ab naam ke akshar (plain/encoded unit, bindu/colon
+/// samet koi bhi `naam_akshar`) aur ant me `;` unit, ya
+/// beech me legacy naam ka arth. Fix14: bina-semicolon
+/// ajnabi naam bhi separator unit hai — naam ke har prefix
+/// par placeholder arth aata hai, isliye `&qwzxplk` agle
+/// token akshar se juda ho to bhi matcher peeche-hat kar
+/// sahi ant (naam ke thik baad) chun leta hai; lamba prefix
+/// token akshar kha jaye to woh arth fail ho kar chhota
+/// arth aazmaya jata hai. Naam kitna bhi lamba ho — cap
+/// sirf kaam seemit rakhne ke liye bahut upar hai aur wahan
+/// bhi aage ke naam-run ke har ant par placeholder arth
+/// aata hai (fail-closed, leak nahi).
 fn named_entity_outs(
     text: &str,
     start_pos: usize,
     first: char,
     depth: usize,
-    out: &mut Vec<(char, usize)>,
+    out: &mut Vec<Arth>,
+    cache: &mut DecodeCache,
 ) {
-    // Haal: (sthan, chhota-naam ya lambai-sentinel, akshar-ginti)
-    let mut states: Vec<(usize, String, usize)> =
-        vec![(start_pos, first.to_ascii_lowercase().to_string(), 1)];
-    let mut seen: std::collections::HashSet<(usize, String, usize)> = Default::default();
-    seen.insert(states[0].clone());
+    // Haal: (sthan, chhota-naam ya lambai-sentinel, akshar-ginti).
+    // Naam Rc hai: lambi naam-kadi par har haal String clone
+    // nahi karta, sentinel ek hi saajha hai.
+    let mut states: Vec<(usize, std::rc::Rc<str>, usize)> = vec![(
+        start_pos,
+        std::rc::Rc::from(first.to_ascii_lowercase().to_string().as_str()),
+        1,
+    )];
+    // Ek hi (sthan, naam) par chhoti ginti wala haal bade ko
+    // hara deta hai (cap der se aata hai, bhavishya wahi hai)
+    // — encoded body ki shakhaein state na phulayein.
+    let mut seen: std::collections::HashMap<(usize, std::rc::Rc<str>), usize> =
+        Default::default();
+    seen.insert((start_pos, states[0].1.clone()), 1);
+    // Bina-semicolon placeholder arth ke ant-sthan: dedup yahin
+    // hai taaki lambi naam-kadi par `push_out` ki linear khoj
+    // O(n^2) na bane.
+    let mut placeholder_ends: std::collections::HashSet<usize> = Default::default();
     let mut i = 0usize;
     while i < states.len() {
         let (p, naam, ginti) = states[i].clone();
         i += 1;
+        // Bina-semicolon arth: yahan tak ka naam hi separator
+        // unit hai, chahe naam suchi me ho ya na ho.
+        if placeholder_ends.insert(p) {
+            out.push((PLACEHOLDER, p, false));
+        }
         if let Some(ch) = legacy_entity_char(&naam) {
-            push_out(out, ch, p);
-            push_out(out, PLACEHOLDER, p);
+            push_out(out, ch, p, true);
         }
         if ginti >= 8192 {
-            // Aseemit lamba naam: aage `;` ho aur beech me sirf
-            // naam-akshar hon to wahan tak placeholder arth —
-            // cap par fail-closed, aadha naam leak nahi.
+            // Aseemit lamba naam: aage ka plain naam-run (bindu/
+            // colon samet, whitespace/`&` par ruk kar) har ant
+            // par placeholder arth rakhta hai, aur `;` (ASCII/
+            // fullwidth/small-form) aaye to uske baad bhi —
+            // cap par fail-closed, aadha naam leak nahi. Khoj
+            // seema 65536 byte hai (ghoshit seema, REPORT me).
             let khoj_end = (p + 65536).min(text.len());
             let khoj_end = (p..=khoj_end)
                 .rev()
                 .find(|&j| text.is_char_boundary(j))
                 .unwrap_or(p);
-            if let Some(rel) = text[p..khoj_end].find(';') {
-                if text[p..p + rel].chars().all(|c| c.is_ascii_alphanumeric()) {
-                    push_out(out, PLACEHOLDER, p + rel + 1);
+            for (rel, c) in text[p..khoj_end].char_indices() {
+                let canon = canonical_char(c);
+                let end = p + rel + c.len_utf8();
+                if canon == ';' {
+                    if placeholder_ends.insert(end) {
+                        out.push((PLACEHOLDER, end, true));
+                    }
+                    break;
+                }
+                if !naam_akshar(canon) {
+                    break;
+                }
+                if placeholder_ends.insert(end) {
+                    out.push((PLACEHOLDER, end, false));
                 }
             }
             continue;
@@ -1240,25 +1625,42 @@ fn named_entity_outs(
         if states.len() > 20000 {
             continue;
         }
-        for (c, end) in unit_outs(text, p, depth) {
+        // Agla naam-akshar: encoded unit arth, aur literal
+        // `%`/`\` arth bhi (`&a%zz;` me `%` percent-escape
+        // nahi banta, phir bhi naam ka hissa hai — warna
+        // naam wahan ruk kar baaki hissa leak hota).
+        let mut agle: Vec<Arth> = unit_outs(text, p, depth, cache);
+        if p < text.len() {
+            let lit_c = text[p..].chars().next().unwrap();
+            let lit = canonical_char(lit_c);
+            if matches!(lit, '%' | '\\') {
+                agle.push((lit, p + lit_c.len_utf8(), true));
+            }
+        }
+        for (c, end, poora) in agle {
             if c == ';' {
                 if let Some(ch) = named_entity_char(&naam) {
-                    push_out(out, ch, end);
+                    push_out(out, ch, end, true);
                 }
                 // Koi bhi `&naam;` placeholder arth rakhta hai:
                 // suchi-bahar naam bhi separator unit hai.
-                push_out(out, PLACEHOLDER, end);
-            } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                let nayi = if naam == "\0lamba" || naam.len() >= 16 {
-                    "\0lamba".to_string()
+                push_out(out, PLACEHOLDER, end, true);
+            } else if naam_akshar(c)
+                && (c != PLACEHOLDER || (poora && placeholder_aage_chalega(text, end)))
+            {
+                let nayi: std::rc::Rc<str> = if &*naam == "\0lamba" {
+                    naam.clone()
+                } else if naam.len() >= 16 {
+                    std::rc::Rc::from("\0lamba")
                 } else {
-                    let mut s = naam.clone();
+                    let mut s = naam.to_string();
                     s.push(c.to_ascii_lowercase());
-                    s
+                    std::rc::Rc::from(s.as_str())
                 };
-                let ns = (end, nayi, ginti + 1);
-                if seen.insert(ns.clone()) {
-                    states.push(ns);
+                let key = (end, nayi.clone());
+                if seen.get(&key).is_none_or(|&purani| ginti + 1 < purani) {
+                    seen.insert(key, ginti + 1);
+                    states.push((end, nayi, ginti + 1));
                 }
             }
         }
@@ -1266,28 +1668,50 @@ fn named_entity_outs(
 }
 
 /// Entity body (`&` ke baad ka hissa, asal text me hi):
-/// `#` se numeric, akshar se named. Introducer encoded ho
-/// tab bhi body yahin se padhi jati hai, isliye dohari parat
-/// par bhi wahi any-entity niyam hai — synthetic copy aur
-/// uski lambai cap hi jad thi, woh hat gayi.
-fn parse_entity_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)> {
-    let mut out: Vec<(char, usize)> = Vec::new();
-    for (c, end) in unit_outs(text, pos, depth) {
+/// `#` se numeric, aur uske saath-saath koi bhi naam-body
+/// (akshar, ank, bindu, colon — `naam_akshar` wala koi bhi
+/// akshar) named arth me. Introducer encoded ho (fullwidth/
+/// small-form samet, canonical ho kar) tab bhi body yahin se
+/// padhi jati hai, isliye dohari parat par bhi wahi
+/// any-entity niyam hai — synthetic copy aur uski lambai
+/// cap hi jad thi, woh hat gayi. `&#abc;`/`&#xzz;` jaisa
+/// galat numeric roop bhi naam-body arth se placeholder hai,
+/// aur `&%zz;` me literal `%` naam ka pehla akshar hai.
+fn parse_entity_body(text: &str, pos: usize, depth: usize, cache: &mut DecodeCache) -> Vec<Arth> {
+    if let Some(hit) = cache.body.get(&(1, pos, depth)) {
+        return (**hit).clone();
+    }
+    let mut out: Vec<Arth> = Vec::new();
+    for (c, end, poora) in unit_outs(text, pos, depth, cache) {
         if c == '#' {
-            for (ch, e) in numeric_entity_outs(text, end, depth, false) {
-                push_out(&mut out, ch, e);
+            for (ch, e, poora) in numeric_entity_outs(text, end, depth, false, cache) {
+                push_out(&mut out, ch, e, poora);
             }
-            for (xc, xend) in unit_outs(text, end, depth) {
+            for (xc, xend, _) in unit_outs(text, end, depth, cache) {
                 if xc == 'x' || xc == 'X' {
-                    for (ch, e) in numeric_entity_outs(text, xend, depth, true) {
-                        push_out(&mut out, ch, e);
+                    for (ch, e, poora) in numeric_entity_outs(text, xend, depth, true, cache) {
+                        push_out(&mut out, ch, e, poora);
                     }
                 }
             }
-        } else if c.is_ascii_alphabetic() {
-            named_entity_outs(text, end, c, depth, &mut out);
+        }
+        if naam_akshar(c) && (c != PLACEHOLDER || (poora && placeholder_aage_chalega(text, end))) {
+            named_entity_outs(text, end, c, depth, &mut out, cache);
         }
     }
+    // Literal introducer-akshar naam ka pehla akshar: unit
+    // arth me woh khud nahi aata (`%` percent-body kholta
+    // hai, `\` escape-body; `#` unit arth me aata hai aur
+    // upar naam-body ban chuka hai), isliye `&%zz;`/`&\zz;`
+    // ke liye literal arth alag se hai.
+    if pos < text.len() {
+        let lit_c = text[pos..].chars().next().unwrap();
+        let lit = canonical_char(lit_c);
+        if matches!(lit, '%' | '\\') {
+            named_entity_outs(text, pos + lit_c.len_utf8(), lit, depth, &mut out, cache);
+        }
+    }
+    cache.body.insert((1, pos, depth), std::rc::Rc::new(out.clone()));
     out
 }
 
@@ -1296,27 +1720,30 @@ fn parse_entity_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)>
 /// `\u{...}` (brace me zero kitne bhi), `\xXX`, octal
 /// (saare prefix arth: `\723` ka `\72` bhi), simple `\/`.
 /// Body akshar encoded unit bhi ho sakta hai (`\%75003a`).
-fn parse_escape_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)> {
-    let mut out: Vec<(char, usize)> = Vec::new();
-    for (c, end) in unit_outs(text, pos, depth) {
+fn parse_escape_body(text: &str, pos: usize, depth: usize, cache: &mut DecodeCache) -> Vec<Arth> {
+    if let Some(hit) = cache.body.get(&(2, pos, depth)) {
+        return (**hit).clone();
+    }
+    let mut out: Vec<Arth> = Vec::new();
+    for (c, end, _) in unit_outs(text, pos, depth, cache) {
         match c {
             'u' | 'U' => {
                 // Brace roop: `\u{0000004D}` zero kitne bhi.
-                for (bc, bend) in unit_outs(text, end, depth) {
+                for (bc, bend, _) in unit_outs(text, end, depth, cache) {
                     if bc == '{' {
-                        for (hend, value, _digits) in digit_states(text, bend, depth, 16) {
-                            for (rc, rend) in unit_outs(text, hend, depth) {
+                        for (hend, value, _digits) in digit_states(text, bend, depth, 16, cache) {
+                            for (rc, rend, _) in unit_outs(text, hend, depth, cache) {
                                 if rc == '}' {
-                                    push_out(&mut out, codepoint_char(value), rend);
-                                    push_out(&mut out, PLACEHOLDER, rend);
+                                    push_out(&mut out, codepoint_char(value), rend, true);
+                                    push_out(&mut out, PLACEHOLDER, rend, true);
                                 }
                             }
                         }
                     }
                 }
                 // Chaar-ank aur usse lambi zero-kadi prefix arth.
-                for (ch, e) in digit_run_outs(text, end, depth, 16, 4) {
-                    push_out(&mut out, ch, e);
+                for (ch, e, poora) in digit_run_outs(text, end, depth, 16, 4, cache) {
+                    push_out(&mut out, ch, e, poora);
                 }
                 // Surrogate jodi plain roop me (`\uD83D\uDE00`):
                 // ek akshar arth bhi, taaki emoji token/separator
@@ -1340,7 +1767,7 @@ fn parse_escape_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)>
                                 if (0xdc00..0xe000).contains(&low) {
                                     let cp =
                                         0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
-                                    push_out(&mut out, codepoint_char(cp), end + 10);
+                                    push_out(&mut out, codepoint_char(cp), end + 10, true);
                                 }
                             }
                         }
@@ -1348,21 +1775,21 @@ fn parse_escape_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)>
                 }
             }
             'x' | 'X' => {
-                for (ch, e) in digit_run_outs(text, end, depth, 16, 2) {
-                    push_out(&mut out, ch, e);
+                for (ch, e, poora) in digit_run_outs(text, end, depth, 16, 2, cache) {
+                    push_out(&mut out, ch, e, poora);
                 }
             }
             '0'..='7' => {
                 // Octal: saare prefix arth (`\7`, `\72`, `\723`)
                 // — JS legacy niyam (`\72`+`3`) aur 3-ank arth
                 // dono, matcher sahi wala chunta hai.
-                for (ch, e) in digit_run_outs(text, pos, depth, 8, 1) {
-                    push_out(&mut out, ch, e);
+                for (ch, e, poora) in digit_run_outs(text, pos, depth, 8, 1, cache) {
+                    push_out(&mut out, ch, e, poora);
                 }
                 // Literal ank arth: `\1` me ank khud agla token
                 // akshar ho sakta hai (backslash separator hai).
                 if text[pos..].starts_with(c) {
-                    push_out(&mut out, c, pos + 1);
+                    push_out(&mut out, c, pos + 1, true);
                 }
             }
             _ => {
@@ -1375,47 +1802,68 @@ fn parse_escape_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)>
                     'v' => '\u{000b}',
                     _ => c,
                 };
-                push_out(&mut out, decoded, end);
+                push_out(&mut out, decoded, end, true);
             }
         }
     }
+    cache.body.insert((2, pos, depth), std::rc::Rc::new(out.clone()));
     out
 }
 
 /// Percent body (`%` ke baad ka hissa, asal text me):
 /// `%XX` byte (UTF-8 kram samet), purana `%uXXXX`. Hex ank
 /// encoded unit bhi ho sakte hain (`%%33%41` = `%3A`).
-fn parse_percent_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)> {
-    let mut out: Vec<(char, usize)> = Vec::new();
-    for (c, end) in unit_outs(text, pos, depth) {
+fn parse_percent_body(text: &str, pos: usize, depth: usize, cache: &mut DecodeCache) -> Vec<Arth> {
+    if let Some(hit) = cache.body.get(&(3, pos, depth)) {
+        return (**hit).clone();
+    }
+    let mut out: Vec<Arth> = Vec::new();
+    for (c, end, _) in unit_outs(text, pos, depth, cache) {
         if c == 'u' || c == 'U' {
-            for (ch, e) in digit_run_outs(text, end, depth, 16, 4) {
-                push_out(&mut out, ch, e);
+            for (ch, e, poora) in digit_run_outs(text, end, depth, 16, 4, cache) {
+                push_out(&mut out, ch, e, poora);
             }
         }
     }
-    for (end, value, digits) in digit_states(text, pos, depth, 16) {
+    for (end, value, digits) in digit_states(text, pos, depth, 16, cache) {
         if digits != 2 {
             continue;
         }
         let byte = value as u8;
         if byte < 0x80 {
-            push_out(&mut out, byte as char, end);
+            push_out(&mut out, byte as char, end, true);
         } else {
             // Multi-byte UTF-8: aage ke percent byte jod kar
             // akshar; na bane to placeholder (har byte alag
             // separator unit hai, run poora kram kaatega).
-            push_out(&mut out, PLACEHOLDER, end);
+            push_out(&mut out, PLACEHOLDER, end, true);
             let mut bytes: Vec<u8> = vec![byte];
             let mut p = end;
             while bytes.len() < 4 {
+                // Agla percent byte: literal `%` (fullwidth/
+                // small-form samet) ya encoded `%` arth ke
+                // peeche. Literal wala raasta zaroori hai —
+                // unit arth me `%` khud nahi aata, isliye
+                // `%EF%BC%86` (fullwidth `＆`) ka UTF-8 akshar
+                // banta hi nahi tha aur agli parat leak thi
+                // (fix14 me naapa gaya).
                 let mut agla: Option<(u8, usize)> = None;
-                for (c, cend) in unit_outs(text, p, depth) {
+                let mut byte_sthan: Vec<usize> = Vec::new();
+                if p < text.len() {
+                    let lit_c = text[p..].chars().next().unwrap();
+                    if canonical_char(lit_c) == '%' {
+                        byte_sthan.push(p + lit_c.len_utf8());
+                    }
+                }
+                for (c, cend, _) in unit_outs(text, p, depth, cache) {
                     if c == '%' {
-                        for (hend, hvalue, hdigits) in digit_states(text, cend, depth, 16) {
-                            if hdigits == 2 {
-                                agla = Some((hvalue as u8, hend));
-                            }
+                        byte_sthan.push(cend);
+                    }
+                }
+                for sthan in byte_sthan {
+                    for (hend, hvalue, hdigits) in digit_states(text, sthan, depth, 16, cache) {
+                        if hdigits == 2 {
+                            agla = Some((hvalue as u8, hend));
                         }
                     }
                 }
@@ -1426,7 +1874,7 @@ fn parse_percent_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)
                         if let Ok(s) = std::str::from_utf8(&bytes) {
                             if let Some(ch) = s.chars().next() {
                                 if s.chars().count() == 1 {
-                                    push_out(&mut out, ch, p);
+                                    push_out(&mut out, ch, p, true);
                                 }
                             }
                         }
@@ -1436,33 +1884,35 @@ fn parse_percent_body(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)
             }
         }
     }
+    cache.body.insert((3, pos, depth), std::rc::Rc::new(out.clone()));
     out
 }
 
-fn escape_decoded_depth(text: &str, pos: usize, depth: usize) -> Vec<(char, usize)> {
-    let mut out: Vec<(char, usize)> = Vec::new();
+fn escape_decoded_depth(text: &str, pos: usize, depth: usize, cache: &mut DecodeCache) -> Vec<Arth> {
+    if let Some(hit) = cache.escape.get(&(pos, depth)) {
+        return (**hit).clone();
+    }
+    let mut out: Vec<Arth> = Vec::new();
     if pos >= text.len() || depth > MAX_PARAT {
         return out;
     }
     let c = text[pos..].chars().next().unwrap();
     let body_pos = pos + c.len_utf8();
-    match c {
-        '%' | '\u{ff05}' => {
-            for (ch, e) in parse_percent_body(text, body_pos, depth) {
-                push_out(&mut out, ch, e);
-            }
-        }
-        '\\' | '\u{ff3c}' => {
-            for (ch, e) in parse_escape_body(text, body_pos, depth) {
-                push_out(&mut out, ch, e);
-            }
-        }
-        '&' | '\u{ff06}' => {
-            for (ch, e) in parse_entity_body(text, body_pos, depth) {
-                push_out(&mut out, ch, e);
-            }
-        }
+    // Literal introducer canonical roop me: `＆`/`﹠` bhi `&`
+    // hai, `％`/`﹪` bhi `%`, `＼`/`﹨` bhi `\`.
+    let body_outs = match canonical_char(c) {
+        '%' => parse_percent_body(text, body_pos, depth, cache),
+        '\\' => parse_escape_body(text, body_pos, depth, cache),
+        '&' => parse_entity_body(text, body_pos, depth, cache),
         _ => return out,
+    };
+    // Dedup set se hai, `push_out` ki linear khoj se nahi:
+    // lamba bina-semicolon naam hazaro placeholder arth deta
+    // hai, linear dedup wahan O(n^2) ban jata tha (fix14
+    // crafted naap me mila).
+    let mut seen: std::collections::HashMap<(char, usize), bool> = Default::default();
+    for (ch, e, poora) in body_outs {
+        arth_jodo(&mut out, &mut seen, ch, e, poora);
     }
     // Dohari/triple parat: decoded akshar khud introducer
     // (`&`, `\`, `%`) ho to uske baad ka hissa asal text me
@@ -1470,10 +1920,13 @@ fn escape_decoded_depth(text: &str, pos: usize, depth: usize) -> Vec<(char, usiz
     // dobara, koi synthetic copy ya lambai cap nahi. Isliye
     // `&amp;verbar;`, `\\u003a`, `%26%2358%3B`, `&#92;u003a`,
     // `&percnt;3A` sab ek hi niyam se khulte hain, aur har
-    // parat par any-entity niyam lagta hai.
+    // parat par any-entity niyam lagta hai. Fix14 jad:
+    // decoded akshar canonical ho kar introducer banta hai —
+    // `&#xff06;naam;` ka decoded `＆`, `&#xfe60;naam;` ka
+    // `﹠`, `&#xff05;3A` ka `％` bhi agli parat kholta hai.
+    // Sirf literal text canonical karna hi leak tha.
     let mut queue: Vec<(char, usize, usize)> =
-        out.iter().map(|&(ch, e)| (ch, e, depth)).collect();
-    let mut seen: std::collections::HashSet<(char, usize)> = out.iter().copied().collect();
+        out.iter().map(|&(ch, e, _)| (ch, e, depth)).collect();
     let mut qi = 0usize;
     while qi < queue.len() {
         let (ch, end, d) = queue[qi];
@@ -1481,15 +1934,14 @@ fn escape_decoded_depth(text: &str, pos: usize, depth: usize) -> Vec<(char, usiz
         if d >= MAX_PARAT {
             continue;
         }
-        let naye = match ch {
-            '&' => parse_entity_body(text, end, d + 1),
-            '\\' => parse_escape_body(text, end, d + 1),
-            '%' => parse_percent_body(text, end, d + 1),
+        let naye = match canonical_char(ch) {
+            '&' => parse_entity_body(text, end, d + 1, cache),
+            '\\' => parse_escape_body(text, end, d + 1, cache),
+            '%' => parse_percent_body(text, end, d + 1, cache),
             _ => continue,
         };
-        for (nch, nend) in naye {
-            if seen.insert((nch, nend)) {
-                out.push((nch, nend));
+        for (nch, nend, poora) in naye {
+            if arth_jodo(&mut out, &mut seen, nch, nend, poora) {
                 queue.push((nch, nend, d + 1));
             }
         }
@@ -1524,41 +1976,199 @@ fn escape_decoded_depth(text: &str, pos: usize, depth: usize) -> Vec<(char, usiz
             }
         }
         if khula.len() > 1 {
-            for (ch, e) in escape_decoded_depth(&khula, 0, depth + 1) {
+            for (ch, e, poora) in escape_decoded_depth(&khula, 0, depth + 1, &mut DecodeCache::default()) {
                 if e >= 1 && e <= ant_map.len() {
-                    push_out(&mut out, ch, ant_map[e - 1]);
+                    arth_jodo(&mut out, &mut seen, ch, ant_map[e - 1], poora);
                 }
             }
         }
+    }
+    // Har decoded akshar canonical (fix14): `&#xff58;` ka
+    // `ｘ` token akshar `x` se milta hai, `&#xff1b;` ka `；`
+    // semicolon hai, `&#xfe55;` ka `﹕` colon hai — parat
+    // koi bhi ho, arth ek hi hai.
+    for (ch, _, _) in out.iter_mut() {
+        *ch = canonical_char(*ch);
     }
     // Lambe ant-sthan pehle: ek hi akshar ke do arth hon
     // (`&#55;` poora vs `&#55` prefix, `&amp;` vs `&amp`) to
     // poora arth pehle aazmaya jaye, warna aakhri akshar par
     // `;` jaisa tukda bacha reh jata hai. Chhota arth
     // peeche-hatne ke liye barkarar hai.
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    cache
+        .escape
+        .insert((pos, depth), std::rc::Rc::new(out.clone()));
     out
 }
 
+/// Matcher cache (fix14): ek scrub call ke andar har sthan ka
+/// decoded arth aur separator-unit ant ek hi baar banta hai.
+/// Bina-semicolon naam separator unit banne ke baad `&a&a&a…`
+/// jaisi benign kadi me har sthan se poora run dobara parse
+/// hota tha (crafted dheemapan naapa gaya) — arth wahi hai,
+/// kaam sthan ke anupaat me hai. Cache sirf is scrub call ka
+/// hai, text ke saath khatm ho jata hai.
+struct MatcherCache {
+    decode: DecodeCache,
+    escape: Vec<Option<std::rc::Rc<Vec<Arth>>>>,
+    unit: Vec<Option<std::rc::Rc<Vec<usize>>>>,
+    visited: Vec<u32>,
+    visit_gen: u32,
+    /// (piece pehchan, akshar kram, sthan) -> match ant.
+    /// Match shudh function hai, isliye ek scrub call me
+    /// dobara aane wala haal dobara nahi banta.
+    match_memo: std::collections::HashMap<(usize, usize, usize), Option<usize>>,
+}
+
+impl MatcherCache {
+    fn new(text_len: usize) -> Self {
+        Self {
+            decode: DecodeCache::default(),
+            escape: vec![None; text_len + 1],
+            unit: vec![None; text_len + 1],
+            visited: vec![0; text_len + 1],
+            visit_gen: 0,
+            match_memo: Default::default(),
+        }
+    }
+
+    fn escape_outs(
+        &mut self,
+        text: &str,
+        pos: usize,
+    ) -> std::rc::Rc<Vec<Arth>> {
+        if let Some(outs) = &self.escape[pos] {
+            return outs.clone();
+        }
+        let outs = escape_decoded(text, pos, &mut self.decode);
+        self.escape[pos] = Some(outs.clone());
+        outs
+    }
+
+    /// Ek separator unit ke ant-sthan: koi bhi ek
+    /// non-alphanumeric akshar seedha, ya koi bhi encoded
+    /// unit (`%3A`, `\u003a`, `&#58;`, `&verbar;`,
+    /// `&amp;verbar;`, bina-semicolon `&qwzxplk`) — encoded
+    /// unit token aksharo ke beech separator hi hai, chahe
+    /// decoded akshar alphanumeric hi kyon na ho (obfuscation
+    /// hai, fail-closed). Agar woh asal me agla token akshar
+    /// hai to matcher peeche-hat kar use akshar arth me bhi
+    /// aazmata hai. Suchi nahi hai — alphanumeric nahi hai
+    /// to separator hai, aur any-entity niyam decoder ke
+    /// andar hai, isliye dohari parat par bhi wahi niyam
+    /// hai. Ye sirf strong piece ke andar lagta hai, aam log
+    /// (`fish &amp; chips`) nahi katta.
+    fn unit_ends(&mut self, text: &str, pos: usize) -> std::rc::Rc<Vec<usize>> {
+        if let Some(ends) = &self.unit[pos] {
+            return ends.clone();
+        }
+        let mut ends: Vec<usize> = Vec::new();
+        if pos < text.len() {
+            if let Some(c) = text[pos..].chars().next() {
+                if !c.is_alphanumeric() {
+                    ends.push(pos + c.len_utf8());
+                }
+            }
+            // Ant sort+dedup se: lamba bina-semicolon naam
+            // hazaro placeholder ant deta hai, har ant par
+            // linear `contains` O(n^2) ban jata tha (fix14
+            // crafted naap: 9000-naam par sekand).
+            for &(_decoded, end, _) in self.escape_outs(text, pos).iter() {
+                ends.push(end);
+            }
+            ends.sort_unstable();
+            ends.dedup();
+        }
+        let ends = std::rc::Rc::new(ends);
+        self.unit[pos] = Some(ends.clone());
+        ends
+    }
+
+    /// Lagatar separator run ke saare sambhav ant-sthan (kam
+    /// se kam ek unit), bade se chhote kram me (matcher lamba
+    /// run pehle aazmata hai). Har unit aage badhta hai aur
+    /// sthan dobara nahi aata; ant damga-tarama se bade kram
+    /// me milte hain, sort nahi hota — lambi crafted kadi par
+    /// har sthan se sort karna hi dheemapan tha. Unit ant
+    /// cache se aate hain.
+    fn run_ends(&mut self, text: &str, pos: usize) -> Vec<usize> {
+        self.visit_gen += 1;
+        if self.visit_gen == u32::MAX {
+            self.visited.iter_mut().for_each(|v| *v = 0);
+            self.visit_gen = 1;
+        }
+        let gen = self.visit_gen;
+        let mut stack: Vec<usize> = self.unit_ends(text, pos).as_ref().clone();
+        let mut max_end = pos;
+        while let Some(p) = stack.pop() {
+            if self.visited[p] == gen {
+                continue;
+            }
+            self.visited[p] = gen;
+            max_end = max_end.max(p);
+            for &e in self.unit_ends(text, p).iter() {
+                if self.visited[e] != gen {
+                    stack.push(e);
+                }
+            }
+        }
+        (pos + 1..=max_end)
+            .rev()
+            .filter(|&p| self.visited[p] == gen)
+            .collect()
+    }
+}
+
+/// Agla piece-akshar is sthan par mil sakta hai kya (sasta
+/// filter): seedha canonical akshar, ya introducer
+/// (`%`/`\`/`&`, fullwidth/small-form samet) jiske peeche
+/// encoded roop ho sakta hai, ya space ke liye `+`. Na mile
+/// to recursion bekaar hai — lambi separator kadi par har
+/// run-ant par poora matcher chalana hi dheemapan tha.
+fn agla_akshar_sambhav(text: &str, pos: usize, want: char) -> bool {
+    if pos >= text.len() {
+        return false;
+    }
+    let c = text[pos..].chars().next().unwrap();
+    let canon = canonical_char(c);
+    char_eq_ci(canon, canonical_char(want))
+        || matches!(canon, '%' | '\\' | '&')
+        || (want == ' ' && c == '+')
+}
+
 /// Ek akshar text me kitne roop se aa sakta hai: seedha (case
-/// badla, fullwidth bhi), query `+` (space ke liye), aur har
-/// encoding roop case-insensitive. Har roop ka ant-sthan wapas;
-/// matcher peeche-hat kar sab aazmata hai.
-fn match_char_ends(text: &str, pos: usize, want: char) -> Vec<usize> {
+/// badla, fullwidth/small-form bhi), query `+` (space ke
+/// liye), aur har encoding roop case-insensitive. Har roop
+/// ka ant-sthan wapas; matcher peeche-hat kar sab aazmata hai.
+fn match_char_ends(
+    text: &str,
+    pos: usize,
+    want: char,
+    cache: &mut MatcherCache,
+) -> Vec<usize> {
+    // Piece akshar bhi canonical: URL me fullwidth akshar ho
+    // aur log me ASCII (ya ulta) to wahi akshar hai.
+    let want = canonical_char(want);
     let b = text.as_bytes();
     let mut ends: Vec<usize> = Vec::new();
     if pos >= b.len() {
         return ends;
     }
     if let Some(c) = text[pos..].chars().next() {
-        if char_eq_ci(fold_fullwidth(c), want) {
+        if char_eq_ci(canonical_char(c), want) {
             ends.push(pos + c.len_utf8());
         }
     }
     if want == ' ' && b[pos] == b'+' {
         ends.push(pos + 1);
     }
-    for (decoded, end) in escape_decoded(text, pos) {
+    for &(decoded, end, _) in cache.escape_outs(text, pos).iter() {
         if char_eq_ci(decoded, want) && !ends.contains(&end) {
             ends.push(end);
         }
@@ -1600,82 +2210,36 @@ fn match_char_ends(text: &str, pos: usize, want: char) -> Vec<usize> {
     ends
 }
 
-/// Ek separator unit ke ant-sthan: koi bhi ek non-alphanumeric
-/// akshar seedha, ya encoded roop jiska decoded akshar
-/// non-alphanumeric ho (`%3A`, `\u003a`, `&#58;`, `\:`). Suchi
-/// nahi hai — alphanumeric nahi hai to separator hai. Encoded
-/// akshar alphanumeric ho to woh separator nahi, agla token
-/// akshar hai; matcher use alag se aazmata hai.
-fn separator_unit_ends(text: &str, pos: usize) -> Vec<usize> {
-    let mut ends: Vec<usize> = Vec::new();
-    if pos >= text.len() {
-        return ends;
-    }
-    if let Some(c) = text[pos..].chars().next() {
-        if !c.is_alphanumeric() {
-            ends.push(pos + c.len_utf8());
-        }
-    }
-    // Encoded unit token aksharo ke beech separator unit hai,
-    // chahe decoded akshar alphanumeric hi kyon na ho: koi bhi
-    // entity/escape/percent roop (`&verbar;`, `&amp;verbar;`,
-    // `&#945;`, `%61`, `\u0061`) beech me ghusaya gaya hai to
-    // woh obfuscation hai, fail-closed scrub sahi hai. Agar
-    // woh asal me agla token akshar hai to matcher peeche-hat
-    // kar use akshar arth me bhi aazmata hai. Any-entity
-    // niyam decoder ke andar hai (fix13), yahan alag suchi
-    // nahi hai — isliye dohari parat par bhi wahi niyam hai.
-    // Ye sirf strong piece ke andar lagta hai, aam log
-    // (`fish &amp; chips`) nahi katta.
-    for (_decoded, end) in escape_decoded(text, pos) {
-        if !ends.contains(&end) {
-            ends.push(end);
-        }
-    }
-    ends
-}
-
-/// Lagatar separator run ke saare sambhav ant-sthan (kam se kam
-/// ek unit), chhote se bade kram me. Har unit aage badhta hai
-/// aur sthan dobara nahi aata, isliye lambi crafted punctuation
-/// kadi par bhi kaam run ki lambai ke anupaat me hai.
-fn separator_run_ends(text: &str, pos: usize) -> Vec<usize> {
-    let mut seen: std::collections::HashSet<usize> = Default::default();
-    let mut stack: Vec<usize> = separator_unit_ends(text, pos);
-    let mut out: Vec<usize> = Vec::new();
-    while let Some(p) = stack.pop() {
-        if !seen.insert(p) {
-            continue;
-        }
-        out.push(p);
-        for e in separator_unit_ends(text, p) {
-            if !seen.contains(&e) {
-                stack.push(e);
-            }
-        }
-    }
-    out.sort_unstable();
-    out
-}
-
-fn match_piece_at(text: &str, pos: usize, chars: &[char], strong: bool) -> Option<usize> {
+fn match_piece_at(
+    text: &str,
+    pos: usize,
+    piece_id: usize,
+    chars: &[char],
+    strong: bool,
+    cache: &mut MatcherCache,
+) -> Option<usize> {
     // Memo: separator/encoding shakhaein ek hi (sthan, akshar)
     // jodi dobara na aazmayein — crafted lambi string par
     // exponential khoj band hai.
     let mut failed: std::collections::HashSet<(usize, usize)> = Default::default();
-    match_piece_rec(text, pos, chars, 0, strong, &mut failed)
+    match_piece_rec(text, pos, piece_id, chars, 0, strong, &mut failed, cache)
 }
 
 fn match_piece_rec(
     text: &str,
     pos: usize,
+    piece_id: usize,
     chars: &[char],
     idx: usize,
     strong: bool,
     failed: &mut std::collections::HashSet<(usize, usize)>,
+    cache: &mut MatcherCache,
 ) -> Option<usize> {
     if idx >= chars.len() {
         return None;
+    }
+    if let Some(memo) = cache.match_memo.get(&(piece_id, idx, pos)) {
+        return *memo;
     }
     if failed.contains(&(pos, idx)) {
         return None;
@@ -1686,35 +2250,43 @@ fn match_piece_rec(
     // run aaye, ya bilkul na aaye (joda roop), dono wahi token
     // hai — `m8-k3-x7` segment ka `m8:k3:x7`/`m8k3x7` log band.
     if strong && !chars[idx].is_alphanumeric() {
-        let run_ends = separator_run_ends(text, pos);
+        let run_ends = cache.run_ends(text, pos);
         if idx + 1 == chars.len() {
             // Antim separator: poora run kaato, na ho to joda roop.
-            result = Some(run_ends.last().copied().unwrap_or(pos));
+            result = Some(run_ends.first().copied().unwrap_or(pos));
         } else {
             // Lamba run pehle: chhota run encoded separator ke
             // beech me ruk kar uske hex ank ko token akshar
             // samajh sakta hai (`%7C` ke baad token akshar `7`
             // ho to aadha match, baaki `C7` leak). Lamba run
             // fail ho to chhote par peeche hatna barkarar hai.
-            for end in run_ends.iter().rev() {
-                if let Some(done) = match_piece_rec(text, *end, chars, idx + 1, strong, failed)
+            for end in run_ends.iter() {
+                if chars[idx + 1].is_alphanumeric()
+                    && !agla_akshar_sambhav(text, *end, chars[idx + 1])
+                {
+                    continue;
+                }
+                if let Some(done) =
+                    match_piece_rec(text, *end, piece_id, chars, idx + 1, strong, failed, cache)
                 {
                     result = Some(done);
                     break;
                 }
             }
             if result.is_none() {
-                result = match_piece_rec(text, pos, chars, idx + 1, strong, failed);
+                result = match_piece_rec(text, pos, piece_id, chars, idx + 1, strong, failed, cache);
             }
         }
     }
     if result.is_none() {
-        for end in match_char_ends(text, pos, chars[idx]) {
+        for end in match_char_ends(text, pos, chars[idx], cache) {
             if idx + 1 == chars.len() {
                 result = Some(end);
                 break;
             }
-            if let Some(done) = match_piece_rec(text, end, chars, idx + 1, strong, failed) {
+            if let Some(done) =
+                match_piece_rec(text, end, piece_id, chars, idx + 1, strong, failed, cache)
+            {
                 result = Some(done);
                 break;
             }
@@ -1728,9 +2300,12 @@ fn match_piece_rec(
                 // Lamba run pehle, wajah upar piece-separator
                 // wale niyam me likhi hai (encoded separator ke
                 // hex ank se aadha match na bane).
-                for sep_end in separator_run_ends(text, end).into_iter().rev() {
+                for sep_end in cache.run_ends(text, end) {
+                    if !agla_akshar_sambhav(text, sep_end, chars[idx + 1]) {
+                        continue;
+                    }
                     if let Some(done) =
-                        match_piece_rec(text, sep_end, chars, idx + 1, strong, failed)
+                        match_piece_rec(text, sep_end, piece_id, chars, idx + 1, strong, failed, cache)
                     {
                         result = Some(done);
                         break;
@@ -1745,6 +2320,7 @@ fn match_piece_rec(
     if result.is_none() {
         failed.insert((pos, idx));
     }
+    cache.match_memo.insert((piece_id, idx, pos), result);
     result
 }
 
@@ -1758,13 +2334,21 @@ fn match_piece_rec(
 /// pehle yahi benign overblock ki jad thi). Strong token par ye
 /// niyam lagta hi nahi, woh bare bhi katega.
 fn url_context(text: &str, start: usize, end: usize) -> bool {
-    let b = text.as_bytes();
-    let prev = if start > 0 {
+    // Aas-paas ke akshar canonical roop me (fix14/15): `／delhi`,
+    // `delhi．example`, `﹟home` wahi URL-context hai jo ASCII
+    // roop hai; `city：delhi`/`delhi；jaipur`/`user＠delhi`
+    // ab bhi aam log format hai, context nahi. Sakht niyam
+    // merged crate (fix13 Team2) wale hi hain — canonical sirf
+    // akshar-pehchan badalta hai, niyam dheela nahi karta:
+    // akela `&`/`;`/`:`/`@`/`=` ab bhi context nahi hai.
+    let prev_raw = if start > 0 {
         text[..start].chars().next_back()
     } else {
         None
     };
-    let next = text[end..].chars().next();
+    let prev = prev_raw.map(canonical_char);
+    let next_raw = text[end..].chars().next();
+    let next = next_raw.map(canonical_char);
     // Isi bina-space token ka pehle/baad wala hissa: URL nishan
     // wahi token me ho tabhi context hai.
     let token_start = text[..start]
@@ -1777,42 +2361,75 @@ fn url_context(text: &str, start: usize, end: usize) -> bool {
         .map(|i| end + i)
         .unwrap_or(text.len());
     let after_token = &text[end..token_end];
+    let before_canon = |targets: &[char]| {
+        before_token
+            .chars()
+            .any(|c| targets.contains(&canonical_char(c)))
+    };
+    let after_canon = |targets: &[char]| {
+        after_token
+            .chars()
+            .any(|c| targets.contains(&canonical_char(c)))
+    };
 
     if matches!(prev, Some('/' | '?' | '#')) {
         return true;
     }
     // Query/fragment/path ke andar ka `&`/`;`: pehle asal URL
     // nishan (`?a=1&search`, `#a&search`, `/p;search`) ho tabhi.
-    if matches!(prev, Some('&' | ';'))
-        && before_token.chars().any(|c| matches!(c, '?' | '#' | '/'))
+    // Merge union: token-shuru ka `&` query-tukda hai
+    // (`&delhi=jaipur` band), par shabd ke baad ka `&`
+    // aam jod hai (`nagar&jaipur` benign).
+    if prev == Some('&')
+        && before_token.chars().count() == 1
     {
         return true;
     }
-    if prev == Some('.') && start >= 2 && b[start - 2].is_ascii_alphanumeric() {
+    if matches!(prev, Some('&' | ';')) && before_canon(&['?', '#', '/']) {
         return true;
+    }
+    if prev == Some('.') {
+        let prev_start = start - prev_raw.unwrap().len_utf8();
+        if prev_start > 0
+            && text[..prev_start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| canonical_char(c).is_ascii_alphanumeric())
+        {
+            return true;
+        }
     }
     // Userinfo colon: `user:hindi@example.com` — baad me `@`
     // aaye tabhi; `nagar:jaipur` me nahi. Query/path ke andar ka
     // `=`/`:` bhi context hai (`?x=jaipur`, `/nagar:jaipur`),
     // bare pair me nahi.
-    if prev == Some(':') && after_token.contains('@') {
+    if prev == Some(':') && after_canon(&['@']) {
         return true;
     }
-    if matches!(prev, Some('=' | ':'))
-        && before_token.chars().any(|c| matches!(c, '?' | '#' | '/'))
-    {
+    if matches!(prev, Some('=' | ':')) && before_canon(&['?', '#', '/']) {
         return true;
     }
     // Host `@` ke baad: `user@delhi.example`, `user@delhi/p`,
     // `user@delhi:8123` — bare `user@jaipur` nahi.
     if prev == Some('@') {
-        if matches!(next, Some('/')) {
+        if next == Some('/') {
             return true;
         }
         if next == Some(':') {
-            let rest = &text[end + 1..token_end];
-            let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits > 0 && (digits == rest.len() || rest[digits..].starts_with('/')) {
+            let rest_start = end + next_raw.unwrap().len_utf8();
+            let rest = &text[rest_start..token_end];
+            let digits: usize = rest
+                .chars()
+                .take_while(|c| canonical_char(*c).is_ascii_digit())
+                .map(|c| c.len_utf8())
+                .sum();
+            if digits > 0
+                && (rest_start + digits == token_end
+                    || text[rest_start + digits..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| canonical_char(c) == '/'))
+            {
                 return true;
             }
         }
@@ -1820,24 +2437,37 @@ fn url_context(text: &str, start: usize, end: usize) -> bool {
     if matches!(next, Some('/' | '?' | '#')) {
         return true;
     }
-    if next == Some('.')
-        && text[end + 1..]
+    if next == Some('.') {
+        let after = end + next_raw.unwrap().len_utf8();
+        if text[after..]
             .chars()
             .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-    {
-        return true;
+            .is_some_and(|c| canonical_char(c).is_ascii_alphanumeric())
+        {
+            return true;
+        }
     }
-    if next == Some(':') && text[end + 1..].starts_with('/') {
-        return true;
+    if next == Some(':') {
+        let after = end + next_raw.unwrap().len_utf8();
+        if text[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| canonical_char(c) == '/')
+        {
+            return true;
+        }
     }
     // Userinfo naam `@` se pehle: `hindi@example.com`,
     // `hindi@host/p` — bare `meet@jaipur` roop me pehla shabd
     // nahi katega kyunki baad me dot/slash nahi hai.
-    if next == Some('@')
-        && after_token[1..].chars().any(|c| matches!(c, '.' | '/'))
-    {
-        return true;
+    if next == Some('@') {
+        let after = end + next_raw.unwrap().len_utf8();
+        if text[after..token_end]
+            .chars()
+            .any(|c| matches!(canonical_char(c), '.' | '/'))
+        {
+            return true;
+        }
     }
     false
 }
@@ -1968,7 +2598,47 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
     if let Some(f) = fragment {
         groups.push(f);
     }
-    add_canonical_subsequences(&groups, &mut pieces);
+    // Fix14 canonical stream: poora URL kram + sirf pair-value
+    // kram + sirf pair-key kram (query/fragment/matrix), phir
+    // poore kram par filler/key chhod kar chuninda jod. Pair
+    // ke key beech me hon, benign pair beech me ho, ya token
+    // path se query/fragment me jaaye — teeno me joda piece
+    // banta hai; benign joda wahi kasauti par rukta hai.
+    let mut budget = 2048usize;
+    let poora: Vec<String> = groups.iter().flat_map(|g| tukde_of(g)).collect();
+    add_tukde_windows(&poora, &mut pieces, &mut budget);
+    let mut value_tukde: Vec<String> = Vec::new();
+    let mut key_tukde: Vec<String> = Vec::new();
+    let mut pair_srot: Vec<&str> = Vec::new();
+    if let Some(q) = query {
+        pair_srot.push(q);
+    }
+    if let Some(f) = fragment {
+        pair_srot.push(f);
+    }
+    for srot in &pair_srot {
+        for pair in srot.split(|c| matches!(c, '&' | ';')) {
+            if let Some((k, v)) = pair.split_once('=') {
+                key_tukde.extend(tukde_of(k));
+                value_tukde.extend(tukde_of(v));
+            }
+        }
+    }
+    if let Some(p) = path {
+        for seg in p.split('/') {
+            for matrix in seg.split(';').skip(1) {
+                if let Some((k, v)) = matrix.split_once('=') {
+                    key_tukde.extend(tukde_of(k));
+                    value_tukde.extend(tukde_of(v));
+                }
+            }
+        }
+    }
+    add_tukde_windows(&value_tukde, &mut pieces, &mut budget);
+    add_tukde_windows(&key_tukde, &mut pieces, &mut budget);
+    add_skip_subsequences(&poora, &mut pieces, &mut budget);
+    add_skip_subsequences(&value_tukde, &mut pieces, &mut budget);
+    add_skip_subsequences(&key_tukde, &mut pieces, &mut budget);
     if pieces.is_empty() {
         return text.to_string();
     }
@@ -2002,11 +2672,24 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
             .then_with(|| b.strong.cmp(&a.strong))
     });
 
+    let mut cache = MatcherCache::new(text.len());
+    // Separator-se-shuru strong piece ek sthan par fail ho to
+    // uske separator run ke har ant-sthan par bhi fail hai
+    // (wahan ka run is run ka hissa hai, aur woh sthan khud
+    // yahan aazmaya ja chuka hai) — woh sthan dobara nahi
+    // aazmaye jate. `&a&a&a…` benign kadi par har sthan se
+    // poora run dobara khojna hi dheemapan tha (fix14).
+    let mut mare_sthan: Vec<std::collections::HashSet<usize>> =
+        pieces.iter().map(|_| Default::default()).collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < text.len() {
         let mut matched: Option<usize> = None;
-        for piece in &pieces {
+        for (piece_id, piece) in pieces.iter().enumerate() {
+            let separator_shuru = piece.strong && !piece.chars[0].is_alphanumeric();
+            if separator_shuru && mare_sthan[piece_id].contains(&i) {
+                continue;
+            }
             // Sasta pehla-akshar filter: seedha akshar mile ya
             // encoded roop ka nishan (`%`, `\`, `&`, `+`) ho.
             // Strong piece separator se shuru ho (`-m8-k3`, path
@@ -2015,23 +2698,31 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
             let first = piece.chars[0];
             let tb = text.as_bytes()[i];
             let seedha = text[i..].chars().next().is_some_and(|c| {
-                char_eq_ci(fold_fullwidth(c), first)
+                char_eq_ci(canonical_char(c), canonical_char(first))
                     || (piece.strong
                         && !first.is_alphanumeric()
                         && piece
                             .chars
                             .iter()
                             .find(|p| p.is_alphanumeric())
-                            .is_some_and(|p| char_eq_ci(fold_fullwidth(c), *p)))
+                            .is_some_and(|p| char_eq_ci(canonical_char(c), canonical_char(*p))))
             });
             if !seedha && tb < 0x80 && !matches!(tb, b'%' | b'\\' | b'&' | b'+') {
                 continue;
             }
-            if let Some(end) = match_piece_at(text, i, &piece.chars, piece.strong) {
-                if piece.strong || url_context(text, i, end) {
+            match match_piece_at(text, i, piece_id, &piece.chars, piece.strong, &mut cache) {
+                Some(end) if piece.strong || url_context(text, i, end) => {
                     matched = Some(end);
                     break;
                 }
+                Some(_) => {}
+                None if separator_shuru => {
+                    mare_sthan[piece_id].insert(i);
+                    for end in cache.run_ends(text, i) {
+                        mare_sthan[piece_id].insert(end);
+                    }
+                }
+                None => {}
             }
         }
         match matched {
