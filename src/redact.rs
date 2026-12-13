@@ -351,6 +351,14 @@ fn tukda_benign(t: &str) -> bool {
     if t.is_empty() {
         return false;
     }
+    // Version/product tukda (`css3`, `html5`, `iphone15`) benign
+    // hai: akele bare nahi katega, aur shabd ke saath composite
+    // bhi nahi. Token kram me chuna ja sakta hai (skip wala
+    // raasta use fragment ki tarah chunta hai), isliye token ke
+    // beech version tukda ho to joda phir bhi band hai.
+    if version_tukda(t) {
+        return true;
+    }
     if t.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
@@ -371,6 +379,15 @@ fn tukda_benign(t: &str) -> bool {
 /// aisa tukda chahiye — sirf akela-akshar/ank wali kadi
 /// (`m:8:k:3`) benign nahi, woh kata token ho sakta hai.
 fn tukda_shabd(t: &str) -> bool {
+    if version_tukda(t) {
+        // `html5`/`css3`/`iphone15` ka akshar-hissa shabd hai,
+        // `v10` ka nahi — composite benign pehchan ke liye.
+        let alpha_len = t.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+        let alpha = t[..alpha_len].to_ascii_lowercase();
+        return AAM_SHABD.contains(&alpha.as_str())
+            || CHHOTA_SHABD.contains(&alpha.as_str())
+            || (alpha_len >= 4 && bolne_jaisa(&alpha));
+    }
     if t.chars().all(|c| c.is_ascii_alphabetic()) && !t.is_empty() {
         let lower = t.to_ascii_lowercase();
         return AAM_SHABD.contains(&lower.as_str())
@@ -395,7 +412,13 @@ fn version_tukda(t: &str) -> bool {
         && ank.chars().all(|c| c.is_ascii_digit())
         && (alpha.eq_ignore_ascii_case("v")
             || AAM_SHABD.contains(&alpha.to_ascii_lowercase().as_str())
-            || CHHOTA_SHABD.contains(&alpha.to_ascii_lowercase().as_str()))
+            || CHHOTA_SHABD.contains(&alpha.to_ascii_lowercase().as_str())
+            // Product/model shabd + chhota ank (`iphone15`,
+            // `galaxy24`, `pixel9`): lamba bolne-jaisa akshar-
+            // hissa hi pehchan hai, `ab12`/`abcd12` isme nahi.
+            || (alpha_len >= 5
+                && alpha.chars().any(|c| c.is_ascii_lowercase())
+                && bolne_jaisa(&alpha.to_ascii_lowercase())))
 }
 
 /// Saare tukde benign (ya version tukda) aur kam se kam ek
@@ -405,7 +428,78 @@ fn version_tukda(t: &str) -> bool {
 fn benign_composite(tukde: &[&str]) -> bool {
     !tukde.is_empty()
         && tukde.iter().all(|t| tukda_benign(t) || version_tukda(t))
-        && tukde.iter().any(|t| tukda_shabd(t))
+        && (tukde.iter().any(|t| tukda_shabd(t))
+            // Sirf version tukdo ka joda (`v10`+`v11`,
+            // `html5`+`css3`) token nahi hai.
+            || tukde.iter().all(|t| version_tukda(t))
+            // Tareekh aakaar (`2027/01/05`, `05/01/2027`,
+            // `2027`+`01`) benign hai; ank-matra token kram
+            // (`73`+`19`+`42`, `12:34:56`) is aakaar ka nahi
+            // hai, woh band rahega.
+            || date_tukde_pattern(tukde))
+}
+
+/// Tareekh aakaar ke ank-tukde: saal (1900-2199) ke saath
+/// mahina/din, kisi bhi kram me jo aam tareekh me aata hai.
+fn date_tukde_pattern(tukde: &[&str]) -> bool {
+    let ank: Option<Vec<u32>> = tukde
+        .iter()
+        .map(|t| {
+            if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+                t.parse::<u32>().ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    let Some(ank) = ank else { return false };
+    let saal = |v: u32| (1900..=2199).contains(&v);
+    let mahina = |v: u32| (1..=12).contains(&v);
+    let din = |v: u32| (1..=31).contains(&v);
+    match ank.as_slice() {
+        [a, b] => {
+            (tukde[0].len() == 4 && saal(*a) && mahina(*b))
+                || (tukde[1].len() == 4 && mahina(*a) && saal(*b))
+        }
+        [a, b, c] => {
+            (tukde[0].len() == 4 && saal(*a) && mahina(*b) && din(*c))
+                || (tukde[2].len() == 4
+                    && saal(*c)
+                    && ((din(*a) && mahina(*b)) || (mahina(*a) && din(*b))))
+        }
+        _ => false,
+    }
+}
+
+/// Samay aakaar ke ank-tukde (`09:45:12`). Aakaar akela
+/// benign saboot nahi hai (`12:34:56` kata token bhi ho
+/// sakta hai) — ye sirf date/time key ke context me benign
+/// mana jata hai, neeche generation me.
+fn time_tukde_pattern(tukde: &[&str]) -> bool {
+    tukde.len() == 3
+        && tukde.iter().all(|t| t.len() == 2 && t.chars().all(|c| c.is_ascii_digit()))
+        && tukde[0].parse::<u32>().is_ok_and(|h| h <= 23)
+        && tukde[1].parse::<u32>().is_ok_and(|m| m <= 59)
+        && tukde[2].parse::<u32>().is_ok_and(|sec| sec <= 59)
+}
+
+/// Date/time key shabd hai kya (`date=`, `time=`, `year=`).
+fn date_time_shabd(t: &str) -> bool {
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "date" | "time" | "year" | "month" | "day" | "hour" | "minute" | "second"
+            | "saal" | "mahina" | "din" | "samay" | "tareekh" | "datetime"
+    )
+}
+
+/// Shudh akshar wala bada shabd tukda (`search`, `OrderDetails`).
+/// Version tukda (`css3`) isme nahi hai: woh token kram ke
+/// beech ho to poora kram band rahega, aam shabd ke saath
+/// ek token tukda wala niyam use nahi rokega.
+fn tukda_word4(t: &str) -> bool {
+    t.chars().count() >= 4
+        && t.chars().all(|c| c.is_ascii_alphabetic())
+        && tukda_shabd(t)
 }
 
 
@@ -421,9 +515,7 @@ fn tukde_kram_strong(tukde: &[&str]) -> bool {
         return false;
     }
     let non_benign = tukde.iter().filter(|t| !tukda_benign(t)).count();
-    let has_word4 = tukde
-        .iter()
-        .any(|t| t.chars().count() >= 4 && tukda_shabd(t));
+    let has_word4 = tukde.iter().any(|t| tukda_word4(t));
     if has_word4 && non_benign < 2 {
         // Chhoot: bada-akshar shabd + strong tukda token-kram hai
         // (`DUMMY TOK9` percent-space wala token), aam chhota
@@ -487,7 +579,10 @@ fn classify(s: &str) -> Option<bool> {
             && ank_hissa.chars().count() <= 2
             && ank_hissa.chars().all(|c| c.is_ascii_digit())
             && (AAM_SHABD.contains(&alpha_hissa.to_ascii_lowercase().as_str())
-                || CHHOTA_SHABD.contains(&alpha_hissa.to_ascii_lowercase().as_str()))
+                || CHHOTA_SHABD.contains(&alpha_hissa.to_ascii_lowercase().as_str())
+                || (alpha_len >= 5
+                    && alpha_hissa.chars().any(|c| c.is_ascii_lowercase())
+                    && bolne_jaisa(&alpha_hissa.to_ascii_lowercase())))
         {
             return Some(false);
         }
@@ -518,6 +613,33 @@ fn classify(s: &str) -> Option<bool> {
         prev_upper = Some(up);
     }
     let lower = s.to_ascii_lowercase();
+    // PascalCase/camelCase shabd-joda (`OrderDetails`,
+    // `UserSettings`, `PaymentHistory`): har camel tukda
+    // shabd-jaisa ho to ye aam naam hai, case-badal ginati
+    // (3) use token nahi banati. `aBcDeF` ke tukde ek-akshar
+    // hain, woh token hi rahega.
+    if s.chars().all(|c| c.is_ascii_alphabetic()) && transitions >= 2 {
+        let ch: Vec<char> = s.chars().collect();
+        let mut tukde: Vec<String> = Vec::new();
+        let mut start = 0usize;
+        for i in 1..ch.len() {
+            if ch[i].is_uppercase() && ch[i - 1].is_lowercase() {
+                tukde.push(ch[start..i].iter().collect());
+                start = i;
+            }
+        }
+        tukde.push(ch[start..].iter().collect());
+        if tukde.len() >= 2
+            && tukde.iter().all(|t| {
+                t.chars().count() >= 3
+                    && (AAM_SHABD.contains(&t.to_ascii_lowercase().as_str())
+                        || CHHOTA_SHABD.contains(&t.to_ascii_lowercase().as_str())
+                        || bolne_jaisa(&t.to_ascii_lowercase()))
+            })
+        {
+            return Some(false);
+        }
+    }
     if transitions >= 3
         || (transitions == 2
             && !(s.chars().all(|c| c.is_ascii_alphabetic()) && bolne_jaisa(&lower)))
@@ -775,6 +897,20 @@ fn canonical_piece(raw: &str) -> String {
                 i = end;
                 continue;
             }
+            // Numeric entity (`&#58;`, `&#58` bina-semicolon)
+            // neeche decoder se khulega; uske alawa `&` yahan
+            // structural separator hai (`?x=r7&t2&p9`,
+            // `?a=zq3&b=w8n`) — agla tukda entity-naam samajh
+            // kar nigalna hi akhiri-tukda leak ki jad thi:
+            // decoder ka bina-semicolon placeholder arth
+            // `&b=w8n` poora kha jata tha aur `w8n` tukda
+            // stream se gayab ho jata tha.
+            let numeric = i + 1 < b.len() && b[i + 1] == b'#';
+            if !numeric {
+                out.push(':');
+                i += 1;
+                continue;
+            }
         }
         if let Some((c, end)) = canonical_escape_special(raw, i) {
             let c = fold_fullwidth(c);
@@ -783,11 +919,23 @@ fn canonical_piece(raw: &str) -> String {
             continue;
         }
         if matches!(b[i], b'%' | b'\\' | b'&') {
-            let best = escape_decoded(raw, i, &mut cache)
+            // Placeholder arth sabse lamba ho sakta hai kyunki
+            // woh agle tukde ko bina-semicolon entity-naam
+            // samajh kar nigal leta hai (`%26b=w8n`); asal
+            // decoded akshar wala arth hi sahi ant hai.
+            // Placeholder tabhi jab koi asal arth na ho.
+            let arth = escape_decoded(raw, i, &mut cache);
+            let best = arth
                 .iter()
                 .copied()
-                .filter(|(_, end, _)| *end > i)
-                .max_by_key(|(c, end, _)| (*end, c.is_alphanumeric()));
+                .filter(|(c, end, _)| *end > i && *c != PLACEHOLDER)
+                .max_by_key(|(c, end, _)| (*end, c.is_alphanumeric()))
+                .or_else(|| {
+                    arth.iter()
+                        .copied()
+                        .filter(|(_, end, _)| *end > i)
+                        .max_by_key(|(c, end, _)| (*end, c.is_alphanumeric()))
+                });
             if let Some((c, end, _)) = best {
                 // Dohari parat me ajnabi named entity: decoded
                 // `&` ke baad `naam;` ho to poora separator hai
@@ -841,9 +989,7 @@ fn joda_piece_bane(tukde: &[&str]) -> Option<String> {
     }
     let non_benign = tukde.iter().filter(|t| !tukda_benign(t)).count();
     let all_single = tukde.iter().all(|t| t.chars().count() == 1);
-    let has_word4 = tukde
-        .iter()
-        .any(|t| t.chars().count() >= 4 && tukda_shabd(t));
+    let has_word4 = tukde.iter().any(|t| tukda_word4(t));
     let bada_shabd = tukde.iter().any(|t| {
         t.chars().count() >= 4 && t.chars().all(|c| c.is_ascii_uppercase())
     });
@@ -851,7 +997,10 @@ fn joda_piece_bane(tukde: &[&str]) -> Option<String> {
     if has_word4 && non_benign < 2 && !(bada_shabd && strong_tukda) {
         return None;
     }
-    if non_benign < 2 && joda_len < 6 && !all_single {
+    // Chhota joda tabhi rukega jab koi token-tukda hi na ho
+    // (`12`+`34`); ek token-tukda ke saath ank/version tail
+    // (`k7`+`73`, `v2`+`k7`) kata token hai, band rahega.
+    if non_benign == 0 && joda_len < 6 && !all_single {
         return None;
     }
     if classify(&joda) == Some(true) {
@@ -875,6 +1024,28 @@ fn joda_piece_dalo(tukde: &[&str], pieces: &mut Vec<Piece>, budget: &mut usize) 
     *budget > 0
 }
 
+/// Fragment-jaisa benign tukda jo token ka hissa ho sakta
+/// hai: ank-matra (`731`, `73`), akela akshar (`g`, `n`),
+/// version (`css3`, `v10`). Separator-inside piece kata ho
+/// (`zq-3`, `w8-n`, `p5-k`) ya akhiri tukda ank-matra ho
+/// (`?a=731`) to yahi tukda chuna jana chahiye, warna aadha
+/// match akhiri tukda khula chhod deta hai. Aam shabd filler
+/// isme nahi hai — woh chhoda hi jayega.
+fn fragment_tukda(t: &str) -> bool {
+    t.chars().count() == 1
+        || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
+        || version_tukda(t)
+}
+
+/// Samay aakaar ka joda date/time key ke thik baad ho to
+/// benign hai (`?time=09-45-12`); bina us context ke wahi
+/// aakaar kata token hai (`/12:34:56`), band rahega.
+fn time_context_benign(stream: &[String], start: usize, tukde: &[&str]) -> bool {
+    start > 0
+        && date_time_shabd(&stream[start - 1])
+        && time_tukde_pattern(tukde)
+}
+
 fn add_tukde_windows(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut usize) {
     if tukde.len() < 2 {
         return;
@@ -891,6 +1062,9 @@ fn add_tukde_windows(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut usi
             }
             let frag_refs: Vec<&str> =
                 tukde[start..=end].iter().map(|t| t.as_str()).collect();
+            if time_context_benign(tukde, start, &frag_refs) {
+                continue;
+            }
             if !joda_piece_dalo(&frag_refs, pieces, budget) {
                 return;
             }
@@ -902,13 +1076,16 @@ fn add_tukde_windows(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut usi
 /// (fix14): `/q4/nagar/w8/z3`, `?a=q4&nagar=jaipur&b=w8&c=z3`,
 /// path ke baad query ka pehla tukda (`/q4/w8?z3=x9` me `z3`
 /// ke baad ka `x9` token ka hissa nahi hai). Chune hue tukde
-/// saare token-jaise (non-benign) hote hain; beech me chhode
-/// tukde seemit hain (ek gap 6 tak, kul 12 tak, chune 12 tak,
-/// span 32 tak) aur khoj node-budget se bandhi hai taaki
-/// crafted lamba URL kaam na phula de. Benign shabd chuna
-/// nahi jata, isliye aam slug/version kram isse nahi katta;
-/// chuna joda bhi wahi benign kasauti (`joda_piece_bane`)
-/// paar karta hai.
+/// token-jaise hote hain, ya fragment-jaisa benign tukda
+/// (ank-matra/akela-akshar/version — separator-inside kata
+/// hissa aur akhiri ank tail yahi hai); aam shabd filler
+/// chuna nahi jata. Beech me chhode tukde seemit hain (ek
+/// gap 24 tak, kul 40 tak, chune 12 tak, span 64 tak) aur
+/// khoj node-budget se bandhi hai taaki crafted lamba URL
+/// kaam na phula de — cap filler ginati par nahi, kul kaam
+/// par hai, isliye lamba benign filler token jod nahi
+/// rokta. Chuna joda bhi wahi benign kasauti
+/// (`joda_piece_bane`) paar karta hai.
 fn add_skip_subsequences(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut usize) {
     fn dfs(
         tukde: &[String],
@@ -928,15 +1105,17 @@ fn add_skip_subsequences(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut
         *node_budget -= 1;
         if chune.len() >= 2 && joda_len >= 4 {
             let refs: Vec<&str> = chune.iter().map(|&i| tukde[i].as_str()).collect();
-            if !joda_piece_dalo(&refs, pieces, budget) {
+            if !time_context_benign(tukde, chune[0], &refs)
+                && !joda_piece_dalo(&refs, pieces, budget)
+            {
                 return;
             }
         }
-        if pos >= tukde.len() || pos - start >= 32 || chune.len() >= 12 {
+        if pos >= tukde.len() || pos - start >= 64 || chune.len() >= 12 {
             return;
         }
         // Pehle chuno (lagatar kram pehle mile), phir chhodo.
-        if !tukda_benign(&tukde[pos]) {
+        if !tukda_benign(&tukde[pos]) || fragment_tukda(&tukde[pos]) {
             let naya_len = joda_len + tukde[pos].chars().count();
             if naya_len <= 96 {
                 chune.push(pos);
@@ -955,7 +1134,7 @@ fn add_skip_subsequences(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut
                 chune.pop();
             }
         }
-        if !chune.is_empty() && gap < 6 && kul_chhode < 12 {
+        if !chune.is_empty() && gap < 24 && kul_chhode < 40 {
             dfs(
                 tukde,
                 pos + 1,
@@ -971,30 +1150,48 @@ fn add_skip_subsequences(tukde: &[String], pieces: &mut Vec<Piece>, budget: &mut
         }
     }
     let mut node_budget = 20000usize;
-    for start in 0..tukde.len() {
-        if tukda_benign(&tukde[start]) {
-            continue;
-        }
-        let mut chune: Vec<usize> = Vec::new();
-        dfs(
-            tukde,
-            start,
-            start,
-            &mut chune,
-            0,
-            0,
-            0,
-            pieces,
-            budget,
-            &mut node_budget,
-        );
-        if node_budget == 0 || *budget == 0 {
-            return;
+    // Pehle token-tukda start, phir fragment start (ank/
+    // akela-akshar/version head ke baad filler aur token
+    // ho to bhi joda bane) — node-budget pehle asal token
+    // kram ko mile, crafted kadi me fragment start kaam na
+    // phulayein.
+    for pass in 0..2 {
+        for start in 0..tukde.len() {
+            let token_start = !tukda_benign(&tukde[start]);
+            if (pass == 0) != token_start {
+                continue;
+            }
+            if pass == 1 && !fragment_tukda(&tukde[start]) {
+                continue;
+            }
+            let mut chune: Vec<usize> = Vec::new();
+            dfs(
+                tukde,
+                start,
+                start,
+                &mut chune,
+                0,
+                0,
+                0,
+                pieces,
+                budget,
+                &mut node_budget,
+            );
+            if node_budget == 0 || *budget == 0 {
+                return;
+            }
         }
     }
 }
 
 fn add_piece(raw: &str, pieces: &mut Vec<Piece>) {
+    add_piece_weak(raw, pieces, false);
+}
+
+/// `force_weak`: date/time key ke value jaisa hissa bare
+/// nahi katega, sirf URL-context me — aakaar token-jaisa
+/// ho tab bhi (`time=09-45-12` ka value).
+fn add_piece_weak(raw: &str, pieces: &mut Vec<Piece>, force_weak: bool) {
     // Canonical roop: raw + percent-decode ki har parat (5 tak) +
     // separator/escape canonical roop. URL me `%61b12cd`,
     // `m8%3Ak3`, `m8&colon;k3` ho ya log me decoded/joda aaye,
@@ -1019,7 +1216,7 @@ fn add_piece(raw: &str, pieces: &mut Vec<Piece>) {
         if let Some(strong) = classify(v) {
             pieces.push(Piece {
                 chars: v.chars().collect(),
-                strong,
+                strong: strong && !force_weak,
             });
         }
         // Tukdo ka joda canonical kram strong ho to alag piece:
@@ -1033,18 +1230,32 @@ fn add_piece(raw: &str, pieces: &mut Vec<Piece>) {
             {
                 pieces.push(Piece {
                     chars: joda.chars().collect(),
-                    strong: true,
+                    strong: !force_weak,
                 });
             }
         }
         // Tukde: `x-ab12cd-y`, `ab12cd.html`, `timerErrors` ke
         // andar ka token/aam tukda alag se bhi band ho.
+        // Tareekh ke andar ka saal-tukda alag piece nahi hai:
+        // `date=05/01/2027` ka `2027` bare tareekh log me
+        // `/` context se kat jata tha, woh overblock hai.
+        let v_tukde: Vec<&str> = canon_v.split(':').filter(|t| !t.is_empty()).collect();
+        let v_me_tareekh = (2..=3).any(|len| {
+            v_tukde
+                .windows(len)
+                .any(|w| date_tukde_pattern(w))
+        });
         for tukda in v.split(|c: char| !c.is_alphanumeric()) {
+            if v_me_tareekh
+                && tukda.chars().all(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
             if tukda.chars().count() >= 4 && tukda != v {
                 if let Some(strong) = classify(tukda) {
                     pieces.push(Piece {
                         chars: tukda.chars().collect(),
-                        strong,
+                        strong: strong && !force_weak,
                     });
                 }
             }
@@ -1059,7 +1270,7 @@ fn add_piece(raw: &str, pieces: &mut Vec<Piece>) {
                     if let Some(strong) = classify(&tukda) {
                         pieces.push(Piece {
                             chars: tukda.chars().collect(),
-                            strong,
+                            strong: strong && !force_weak,
                         });
                     }
                 }
@@ -2472,6 +2683,107 @@ fn url_context(text: &str, start: usize, end: usize) -> bool {
     false
 }
 
+/// Ek escape/entity unit ka ant-sthan, agar is sthan par
+/// unit shuru hoti hai: dohari entity (`&amp;#58;`,
+/// `%26verbar%3B`), named/legacy entity, numeric entity
+/// (`&#58;`, bina-semicolon `&#58` bhi), percent/backslash
+/// escape. Structural tod (`#`, `?`, `&`, `;`, `=`, `/`)
+/// unit ke andar ke akshar par nahi hoga — `&amp;#58w8n`
+/// ka `#` fragment nahi hai aur `;` pair-seema nahi hai,
+/// wahi tod dohari-entity leak ki jad thi. Saada `&` jo
+/// entity nahi hai (`&b=w8n`) unit nahi hai, woh structural
+/// separator hi hai.
+fn escape_unit_end(text: &str, pos: usize, cache: &mut DecodeCache) -> Option<usize> {
+    let b = text.as_bytes();
+    if pos >= b.len() || !matches!(b[pos], b'%' | b'\\' | b'&') {
+        return None;
+    }
+    let dohari = escape_decoded(text, pos, cache)
+        .iter()
+        .copied()
+        .filter(|(c, end, _)| *c == '&' && *end > pos)
+        .filter_map(|(_, end, _)| dohari_entity_char(text, end, 0))
+        .max_by_key(|(_, end)| *end);
+    if let Some((_, end)) = dohari {
+        return Some(end);
+    }
+    if b[pos] == b'&' {
+        if let Some(end) = naam_semi_end(text, pos + 1) {
+            return Some(end);
+        }
+        if let Some(end) = legacy_entity_end(text, pos) {
+            return Some(end);
+        }
+        if !(pos + 1 < b.len() && b[pos + 1] == b'#') {
+            return None;
+        }
+    }
+    if let Some((_, end)) = canonical_escape_special(text, pos) {
+        return Some(end);
+    }
+    let arth = escape_decoded(text, pos, cache);
+    arth.iter()
+        .copied()
+        .filter(|(c, end, _)| *end > pos && *c != PLACEHOLDER)
+        .map(|(_, end, _)| end)
+        .max()
+        .or_else(|| {
+            arth.iter()
+                .copied()
+                .filter(|(_, end, _)| *end > pos)
+                .map(|(_, end, _)| end)
+                .max()
+        })
+}
+
+/// Structural tod ke sthan: delimiter jo escape/entity unit
+/// ke andar hai woh tod nahi hai.
+fn structural_delim_sthan(text: &str, delims: &[char]) -> Vec<usize> {
+    let mut cache = DecodeCache::default();
+    let mut sthan = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        if let Some(end) = escape_unit_end(text, i, &mut cache) {
+            if end > i {
+                i = end;
+                continue;
+            }
+        }
+        let c = text[i..].chars().next().unwrap();
+        if delims.contains(&c) {
+            sthan.push(i);
+        }
+        i += c.len_utf8();
+    }
+    sthan
+}
+
+fn split_once_structural<'a>(text: &'a str, delim: char) -> Option<(&'a str, &'a str)> {
+    let sthan = structural_delim_sthan(text, &[delim]);
+    sthan
+        .first()
+        .map(|&i| (&text[..i], &text[i + delim.len_utf8()..]))
+}
+
+fn rsplit_once_structural<'a>(text: &'a str, delim: char) -> Option<(&'a str, &'a str)> {
+    let sthan = structural_delim_sthan(text, &[delim]);
+    sthan
+        .last()
+        .map(|&i| (&text[..i], &text[i + delim.len_utf8()..]))
+}
+
+fn structural_split<'a>(text: &'a str, delims: &[char]) -> Vec<&'a str> {
+    let sthan = structural_delim_sthan(text, delims);
+    let mut out = Vec::with_capacity(sthan.len() + 1);
+    let mut start = 0usize;
+    for i in sthan {
+        out.push(&text[start..i]);
+        start = i + text[i..].chars().next().unwrap().len_utf8();
+    }
+    out.push(&text[start..]);
+    out
+}
+
 /// Log-raaste ki string (JS logs/scriptErrors/callbackErrors/dom
 /// snapshot/error/raw_json/title) se final-URL ke gupt hisse scrub
 /// karo (fix9 jad, fix11 sakht): poora URL origin se badalta hai;
@@ -2497,11 +2809,11 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
     // URL ke hisse haath se (Url type path/query rakhta hai par
     // fragment/userinfo raw roop yahin chahiye; parse fail ho tab
     // bhi hisse scrub hon, isliye raw todna surakshit hai).
-    let (before_frag, fragment) = match final_url.split_once('#') {
+    let (before_frag, fragment) = match split_once_structural(final_url, '#') {
         Some((a, f)) => (a, Some(f)),
         None => (final_url, None),
     };
-    let (before_query, query) = match before_frag.split_once('?') {
+    let (before_query, query) = match split_once_structural(before_frag, '?') {
         Some((a, q)) => (a, Some(q)),
         None => (before_frag, None),
     };
@@ -2509,18 +2821,21 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
         Some((sch, rest)) => (Some(sch), rest),
         None => (None, before_query),
     };
-    let (authority, path) = match after_scheme.find('/') {
-        Some(i) => (&after_scheme[..i], Some(&after_scheme[i..])),
+    let (authority, path) = match structural_delim_sthan(after_scheme, &['/']).first() {
+        Some(&i) => (&after_scheme[..i], Some(&after_scheme[i..])),
         None => (after_scheme, None),
     };
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
+    let (userinfo, hostport) = match rsplit_once_structural(authority, '@') {
         Some((u, h)) => (Some(u), h),
         None => (None, authority),
     };
     let host = if let Some(rest) = hostport.strip_prefix('[') {
         rest.split(']').next().unwrap_or(rest)
     } else {
-        hostport.split(':').next().unwrap_or(hostport)
+        structural_split(hostport, &[':'])
+            .into_iter()
+            .next()
+            .unwrap_or(hostport)
     };
 
     let mut pieces: Vec<Piece> = Vec::new();
@@ -2533,11 +2848,15 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
     }
     if let Some(q) = query {
         add_piece(q, &mut pieces);
-        for pair in q.split(|c| matches!(c, '&' | ';')) {
+        for pair in structural_split(q, &['&', ';']) {
             add_piece(pair, &mut pieces);
-            if let Some((k, v)) = pair.split_once('=') {
+            if let Some((k, v)) = split_once_structural(pair, '=') {
                 add_piece(k, &mut pieces);
-                add_piece(v, &mut pieces);
+                if tukde_of(k).iter().any(|t| date_time_shabd(t)) {
+                    add_piece_weak(v, &mut pieces, true);
+                } else {
+                    add_piece(v, &mut pieces);
+                }
             } else {
                 add_piece(pair, &mut pieces);
             }
@@ -2545,22 +2864,42 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
     }
     if let Some(f) = fragment {
         add_piece(f, &mut pieces);
-        for part in f.split(|c| matches!(c, '&' | '=' | '/' | '?' | ';' | ',')) {
-            add_piece(part, &mut pieces);
+        // Date/time pair ka value fragment me bhi bare nahi
+        // katega.
+        let mut weak_parts: Vec<&str> = Vec::new();
+        for pair in structural_split(f, &['&', ';']) {
+            if let Some((k, v)) = split_once_structural(pair, '=') {
+                if tukde_of(k).iter().any(|t| date_time_shabd(t)) {
+                    weak_parts.push(v);
+                }
+            }
+        }
+        for part in structural_split(f, &['&', '=', '/', '?', ';', ',']) {
+            if weak_parts.contains(&part) {
+                add_piece_weak(part, &mut pieces, true);
+            } else {
+                add_piece(part, &mut pieces);
+            }
         }
     }
     if let Some(p) = path {
         if p != "/" {
             add_piece(p, &mut pieces);
             add_piece(p.trim_start_matches('/'), &mut pieces);
-            for seg in p.split('/') {
-                add_piece(seg, &mut pieces);
+            let mut prev_date_time = false;
+            for seg in structural_split(p, &['/']) {
+                if prev_date_time {
+                    add_piece_weak(seg, &mut pieces, true);
+                } else {
+                    add_piece(seg, &mut pieces);
+                }
+                prev_date_time = tukde_of(seg).iter().any(|t| date_time_shabd(t));
             }
         }
     }
     if let Some(u) = userinfo {
         add_piece(u, &mut pieces);
-        for part in u.split(':') {
+        for part in structural_split(u, &[':']) {
             add_piece(part, &mut pieces);
         }
     }
@@ -2570,7 +2909,7 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
     if !host_is_ip && !host.is_empty() {
         add_piece(host, &mut pieces);
         add_piece(hostport, &mut pieces);
-        for label in host.split('.') {
+        for label in structural_split(host, &['.']) {
             add_piece(label, &mut pieces);
         }
     }
@@ -2617,18 +2956,31 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
         pair_srot.push(f);
     }
     for srot in &pair_srot {
-        for pair in srot.split(|c| matches!(c, '&' | ';')) {
-            if let Some((k, v)) = pair.split_once('=') {
+        for pair in structural_split(srot, &['&', ';']) {
+            if let Some((k, v)) = split_once_structural(pair, '=') {
                 key_tukde.extend(tukde_of(k));
+                // Date/time key ka nishan value stream me bhi
+                // rahe taaki samay-aakaar joda wahan bhi
+                // benign pehchana jaye.
+                if let Some(nishan) =
+                    tukde_of(k).into_iter().find(|t| date_time_shabd(t))
+                {
+                    value_tukde.push(nishan);
+                }
                 value_tukde.extend(tukde_of(v));
             }
         }
     }
     if let Some(p) = path {
-        for seg in p.split('/') {
-            for matrix in seg.split(';').skip(1) {
-                if let Some((k, v)) = matrix.split_once('=') {
+        for seg in structural_split(p, &['/']) {
+            for matrix in structural_split(seg, &[';']).into_iter().skip(1) {
+                if let Some((k, v)) = split_once_structural(matrix, '=') {
                     key_tukde.extend(tukde_of(k));
+                    if let Some(nishan) =
+                        tukde_of(k).into_iter().find(|t| date_time_shabd(t))
+                    {
+                        value_tukde.push(nishan);
+                    }
                     value_tukde.extend(tukde_of(v));
                 }
             }
@@ -2636,14 +2988,24 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
     }
     add_tukde_windows(&value_tukde, &mut pieces, &mut budget);
     add_tukde_windows(&key_tukde, &mut pieces, &mut budget);
-    add_skip_subsequences(&poora, &mut pieces, &mut budget);
+    // Value/key stream pehle: poora stream me key tukde
+    // (`k1`..`k7`) chuninda jod ki shakhaein phula kar
+    // budget kha jate the aur asal value-joda banta hi
+    // nahi tha (lamba benign filler wala leak). Poora
+    // stream uske baad bhi hai — path/fragment/host kram
+    // wahi sambhalta hai.
     add_skip_subsequences(&value_tukde, &mut pieces, &mut budget);
     add_skip_subsequences(&key_tukde, &mut pieces, &mut budget);
+    add_skip_subsequences(&poora, &mut pieces, &mut budget);
     if pieces.is_empty() {
         return text.to_string();
     }
-    // Ek hi roop do baar ho to strong wala jeete; phir lambe
-    // pehle taaki poora token tukdo se pehle kate.
+    // Ek hi roop do baar ho to strong wala jeete; phir
+    // alphanumeric ginati me lambe pehle taaki poora token
+    // tukdo se pehle kate. Raw lambai se kram dena hi aadha-
+    // match leak tha: separator wala piece (`/r3/t8`, raw 6)
+    // poore jode (`r3t8y5`, raw 6) se pehle jeet kar akhiri
+    // tukda khula chhod deta tha.
     let mut seen: std::collections::HashMap<String, usize> = Default::default();
     let mut deduped: Vec<Piece> = Vec::with_capacity(pieces.len());
     for piece in pieces {
@@ -2666,9 +3028,11 @@ pub fn scrub_url_secrets(text: &str, final_url: &str) -> String {
     }
     let mut pieces = deduped;
     pieces.sort_by(|a, b| {
-        b.chars
-            .len()
-            .cmp(&a.chars.len())
+        let a_alnum = a.chars.iter().filter(|c| c.is_alphanumeric()).count();
+        let b_alnum = b.chars.iter().filter(|c| c.is_alphanumeric()).count();
+        b_alnum
+            .cmp(&a_alnum)
+            .then_with(|| b.chars.len().cmp(&a.chars.len()))
             .then_with(|| b.strong.cmp(&a.strong))
     });
 

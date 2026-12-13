@@ -36,15 +36,36 @@ MIT license.
 
 This is **early staging code, not a finished browser** (checked 2026-12-14):
 
-- Feature parity: **5/42**
+- Feature parity: **6/42**
 - P0 security issues closed: **0/15**
-- Merged crate tests: **291 pass, 9 fail** (known redaction leaks/overblocks, being fixed)
+- Merged crate tests: **300 pass, 0 fail** (redaction HN-P24 fixed; fresh verifier probe: 307 pass, 0 fail)
 - Replacing Chromium today: **NO-GO**
 - No 10x speed claim — that proof does not exist yet
 
 What is missing: a full layout/painting engine, reliable rendering of
 everyday websites, and production-grade security. That is the work ahead,
 and it is happening in the open.
+
+
+## HostNavik vs Obscura (honest comparison)
+
+Obscura (h4ckf0r0day/obscura, Apache-2.0) is a mature Rust headless
+browser. Its published benchmark numbers are **Obscura's**, measured on
+its own engine — not HostNavik's.
+
+| | Obscura | HostNavik (today) |
+|---|---|---|
+| Engine | Rust + V8 JavaScript, CDP/MCP | Rust core, JS sandbox via Node runner |
+| Chromium | Not used | Not used in this core; **not yet a Chromium replacement (NO-GO)** |
+| RAM (published) | ~27-31 MB/process on fixtures, median peak RSS 64.2 MB on 98 real pages (their benchmark) | Not yet measured head-to-head |
+| Speed (published) | Fast on fixtures; median 5.2 s vs Chrome 2.1 s on 98 real pages (their benchmark) | No speed claim; no 10x claim |
+| Tests | Their suite | **300 pass, 0 fail** (307 with verifier probe) |
+| Feature parity | Broad | **6/42** |
+| P0 security closed | Their record | **0/15** (not yet fresh-verifier proven) |
+| License | Apache-2.0 | MIT |
+
+HostNavik is original code, not a copy of Obscura. The goal is to earn
+comparable numbers with live proof, step by step, in the open.
 
 ## Try it
 
