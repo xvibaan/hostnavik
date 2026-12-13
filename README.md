@@ -1,10 +1,14 @@
-# HostNavik — A Local Rust Browser Without Chromium
+# HostNavik — Rust AI Browser Without Chromium
 
-**Fast. Light. Yours.**
+**Fast. Light. Yours. Built for humans and AI agents alike.**
 
 HostNavik is an experimental local browser core written in Rust.
 The goal is simple: open the web **without Chromium**, using as little
 RAM as possible, with speed and safety built in from the start.
+
+It is made so that **AI agents can use the web too**: a small, local,
+scriptable browser core that an AI assistant can drive to fetch, read,
+and act on pages, without carrying a giant Chromium engine everywhere.
 
 Built by **ViBAAN (Host)** for everyone, everywhere. Anyone in the world
 can read the code, run it, learn from it, and build on it under the
@@ -17,6 +21,7 @@ MIT license.
 - **Fast** — native Rust fetch, parse, and sandbox paths
 - **Private by design** — local first, sealed profiles, secret redaction
 - **Open for all** — MIT licensed, free to use and improve
+- **AI-ready** — designed for AI agents to browse safely on your behalf
 
 ## What works today
 
