@@ -1,39 +1,75 @@
-# HostNavik
+# HostNavik — A Local Rust Browser Without Chromium
 
-HostNavik ek experimental local browser core hai, Rust me likha hua.
-Lakshya: bina Chromium ke, kam RAM me, tez aur surakshit tareeke se
-web page fetch, parse aur chalana.
+**Fast. Light. Yours.**
 
-## Asal haalat (imaandaar ginati, 2026-12-13 ki jaanch)
+HostNavik is an experimental local browser core written in Rust.
+The goal is simple: open the web **without Chromium**, using as little
+RAM as possible, with speed and safety built in from the start.
 
-Ye taiyaar browser **nahi** hai. Ye early staging code hai.
+Built by **ViBAAN (Host)** for everyone, everywhere. Anyone in the world
+can read the code, run it, learn from it, and build on it under the
+MIT license.
 
-- Parity: **5/42** (HN-P13, HN-P15, HN-P38, HN-P42, HN-P25)
-- P0 security issue band: **0/15**
-- Chromium hatana: abhi **NO-GO** — matlab ye abhi Chromium ka badla nahi hai
-- Speed/RAM ka koi 10x daava nahi hai; aisa saboot abhi hai hi nahi
-- HN-P15 par caveat hai (public HTTPS par fresh re-verify baaki) aur
-  HN-P13 ki EDGE kami khuli hai
+## Why HostNavik?
 
-Jo abhi hai: apna HTTP/TLS fetch raasta (rustls), cookie jar aur sealed
-profile, form submit, encoding/entity decoder, secret-redaction layer,
-aur Node par chalne wala DOM+timer JS sandbox (supervisor + runner).
-Jo nahi hai: poora layout/painting engine, aam website par bharosemand
-rendering, aur production suraksha.
+- **No Chromium** — a small, original Rust core instead of a giant engine
+- **Low RAM** — designed for modest machines and small servers
+- **Fast** — native Rust fetch, parse, and sandbox paths
+- **Private by design** — local first, sealed profiles, secret redaction
+- **Open for all** — MIT licensed, free to use and improve
 
-## Build
+## What works today
 
-Rust toolchain chahiye (cargo). JS sandbox ke liye Node aur Python 3.
+- Own HTTP/TLS fetch path (rustls)
+- Cookie jar and sealed profile storage
+- Form submission
+- Encoding and HTML entity decoding
+- Secret-redaction layer for outgoing text
+- DOM + timer JavaScript sandbox (supervisor + runner on Node)
+
+## Honest status
+
+This is **early staging code, not a finished browser** (checked 2026-12-13):
+
+- Feature parity: **5/42**
+- P0 security issues closed: **0/15**
+- Replacing Chromium today: **NO-GO**
+- No 10x speed claim — that proof does not exist yet
+
+What is missing: a full layout/painting engine, reliable rendering of
+everyday websites, and production-grade security. That is the work ahead,
+and it is happening in the open.
+
+## Try it
+
+You need a Rust toolchain (cargo). The JS sandbox also uses Node and Python 3.
 
 ```sh
+git clone https://github.com/xvibaan/hostnavik.git
+cd hostnavik
 cargo check
 cargo test
 ```
 
-## Licence
+## Roadmap
 
-MIT — dekho `LICENSE`. Third-party crates apne-apne licence par hain
+1. Merge all engine pieces into one crate with a fresh verifier pass
+2. Close the P0 security list
+3. Raise parity step by step with live proof on real pages
+4. Profile persistence, downloads, screenshots, automation API
+5. Measure RAM and speed honestly against existing Rust browsers
+
+## Contributing
+
+Issues, ideas, and pull requests are welcome from every country.
+Please keep claims honest: show a measurement, not a slogan.
+
+## License
+
+MIT — see `LICENSE`. Third-party crates keep their own licenses
 (rustls, ring, flate2, brotli-decompressor, chacha20poly1305,
-webpki-roots); unka code is repo me copy nahi hai, Cargo se aata hai.
+webpki-roots); their code is not copied here, it comes from Cargo.
 
-Banaya: ViBAAN (Host)
+---
+
+*HostNavik — bina Chromium, kam RAM, tez speed. Duniya bhar ke liye khula.*
