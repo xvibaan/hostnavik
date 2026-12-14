@@ -1,0 +1,32 @@
+[package]
+name = "hostnavik-stack-spike"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "HostNavik stack spike: html5ever -> own DOM -> Taffy layout -> tiny-skia paint, CDP/MCP surface, parallel workers. Original code; see CREDITS.md."
+
+[features]
+default = []
+# Real JS engine: deno_core (V8) isolate per worker thread (src/js_v8.rs).
+# Off by default so the stub build stays light — no V8 download/link.
+v8 = ["dep:deno_core", "dep:deno_error", "dep:tokio"]
+
+[dependencies]
+# Optional: only pulled in with `--features v8`. Default features kept
+# (v8, v8_use_custom_libcxx, reactor-tokio) — that is the configuration
+# upstream ships/tests; trimming them is a separate measured decision.
+deno_core = { version = "0.414", optional = true }
+# JsErrorBox for DOM op errors (dom_js.rs); already transitive in lock.
+deno_error = { version = "=0.7.1", optional = true }
+# deno_core posts delayed V8 tasks that need a tokio context on the
+# isolate thread (proven live on S1 2026-12-14: without it the process
+# aborts). Current-thread runtime per isolate worker, entered for life.
+tokio = { version = "1", features = ["rt"], optional = true }
+html5ever = "0.40"
+markup5ever = "0.40"
+taffy = "0.16"
+tiny-skia = "0.12"
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
