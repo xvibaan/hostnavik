@@ -20,7 +20,11 @@
 //!   (Team3 P0 hardening: previously bare eval could reach
 //!   `Deno.core.ops`). `run_page` registers only the allowlisted DOM
 //!   ops (`crate::dom_js`): page JS gets document/console wrappers, no
-//!   network, no filesystem, no host globals.
+//!   network, no filesystem, no host globals. Both paths also delete
+//!   `globalThis.__bootstrap` (and `__infra`) before user code: deleting
+//!   `Deno` alone left `__bootstrap.core.ops` reachable, i.e. direct
+//!   dispatch of the whole op table, bypassing the allowlisted DOM
+//!   wrappers. See [`HOST_GLOBAL_GUARD_JS`].
 //! - Watchdog: every `eval`/`run_page` has a script timeout
 //!   ([`DEFAULT_SCRIPT_TIMEOUT_MS`]); on expiry the host terminates V8
 //!   execution and returns a timeout error instead of blocking forever
@@ -71,6 +75,46 @@ pub const MAX_PAGE_SCRIPT_BYTES_TOTAL: usize = 4 * 1024 * 1024;
 /// page is a stack-overflow (process abort) vector; refusing deep
 /// pages here keeps `run_page` safe until those walks are iterative.
 pub const MAX_DOM_DEPTH: usize = 512;
+
+/// Host-global guard, executed after runtime/DOM setup and before any
+/// user code, on both the bare-eval and page paths.
+///
+/// Why: deno_core leaves two globals that carry the full op table —
+/// `Deno.core.ops` and `__bootstrap.core.ops` (the same ops object;
+/// ~100-125 dispatchable ops, including builtin ops beyond the DOM
+/// allowlist). Deleting only `Deno` (the earlier hardening) left
+/// `__bootstrap.core.ops` open to page JS and bare eval. `__infra`
+/// (deno_core infra helpers) is normally already deleted by deno_core's
+/// own core script; deleting it again is a harmless no-op if absent.
+///
+/// Timing: this must run AFTER `dom_js::BOOTSTRAP_JS` on the page path.
+/// That bootstrap reads `Deno.core.ops` once and captures the ops object
+/// in its closure, then deletes `Deno` itself; every DOM/console wrapper
+/// afterwards calls the captured ops, never a global. So deleting
+/// `__bootstrap`/`Deno` after setup closes direct op dispatch without
+/// breaking the allowlisted DOM surface (proven by the page tests,
+/// which mutate the DOM and log to console after this guard runs).
+/// Upstream Deno likewise deletes `__bootstrap` before user code; the
+/// captured-bootstrap view deno_core keeps in Rust is only reinstalled
+/// as a parameter for its own extension-script loading, not on the
+/// global for `execute_script` user code.
+///
+/// Fail closed: if either ops-bearing global survives the deletes
+/// (e.g. a future deno_core makes it non-configurable), the guard
+/// throws and the caller refuses to run user code at all, instead of
+/// running it with the op table exposed. `WebAssembly` /
+/// `SharedArrayBuffer` deletes are best-effort here (external-memory
+/// bound, see dom_js bootstrap); only the ops-bearing globals gate.
+const HOST_GLOBAL_GUARD_JS: &str = concat!(
+    "delete globalThis.__bootstrap;",
+    "delete globalThis.__infra;",
+    "delete globalThis.Deno;",
+    "delete globalThis.WebAssembly;",
+    "delete globalThis.SharedArrayBuffer;",
+    "if (typeof globalThis.__bootstrap !== 'undefined'",
+    " || typeof globalThis.Deno !== 'undefined')",
+    " { throw new Error('host global guard failed'); }"
+);
 
 enum Request {
     Eval {
@@ -319,9 +363,10 @@ fn worker_loop(
             Request::Eval { source, reply } => {
                 if runtime.is_none() {
                     // Bare eval gets NO host surface: same builtin-op
-                    // denylist as the DOM extension, and the Deno
-                    // global deleted before any user code runs.
-                    // (Previously Deno.core.ops was reachable here.)
+                    // denylist as the DOM extension, and the ops-bearing
+                    // Deno/__bootstrap globals deleted before any user
+                    // code runs. (Previously Deno.core.ops was reachable
+                    // here, then __bootstrap.core.ops still was.)
                     let guard = Extension {
                         name: "hostnavik_eval_guard",
                         middleware_fn: Some(Box::new(|op| {
@@ -335,10 +380,20 @@ fn worker_loop(
                     };
                     let mut rt =
                         make_runtime(heap_limit_bytes, &handle_slot, Some(guard));
-                    let _ = rt.execute_script(
+                    // Fail closed: if the guard cannot close the host
+                    // globals, refuse this eval (runtime stays None, so
+                    // a later eval retries on a fresh runtime) instead
+                    // of running user code with the op table exposed.
+                    if let Err(err) = rt.execute_script(
                         "<hostnavik-eval-guard>",
-                        "delete globalThis.Deno; delete globalThis.WebAssembly; delete globalThis.SharedArrayBuffer;".to_string(),
-                    );
+                        HOST_GLOBAL_GUARD_JS.to_string(),
+                    ) {
+                        let _ = reply.send(Err(format!(
+                            "host global guard failed: {}",
+                            clean_js_error(&err)
+                        )));
+                        continue;
+                    }
                     runtime = Some(rt);
                 }
                 let result = eval_on_runtime(runtime.as_mut().unwrap(), &source);
@@ -416,6 +471,18 @@ fn run_page_on_worker(
     let mut runtime = make_runtime(heap_limit_bytes, handle_slot, Some(extension));
     runtime
         .execute_script("<hostnavik-dom-bootstrap>", dom_js::BOOTSTRAP_JS.to_string())
+        .map_err(|err| format!("bootstrap failed: {}", clean_js_error(&err)))?;
+    // Close the ops-bearing host globals before any page script runs.
+    // BOOTSTRAP_JS has already captured Deno.core.ops in its closure
+    // (and deleted Deno), so the allowlisted DOM/console wrappers keep
+    // working; what this removes is page JS dispatching ops directly
+    // via __bootstrap.core.ops. Guard failure refuses the page
+    // (fail closed) rather than running scripts with ops exposed.
+    runtime
+        .execute_script(
+            "<hostnavik-host-global-guard>",
+            HOST_GLOBAL_GUARD_JS.to_string(),
+        )
         .map_err(|err| format!("bootstrap failed: {}", clean_js_error(&err)))?;
     let mut script_errors = Vec::new();
     for (i, src) in scripts.iter().enumerate() {
@@ -600,7 +667,9 @@ mod tests {
 
     #[test]
     fn host_surface_closed_in_eval_and_page() {
-        // Bare eval: no Deno/fetch/process/require/Bun host globals.
+        // Bare eval: no Deno/fetch/process/require/Bun host globals, and
+        // no deno_core-internal __bootstrap/__infra (the __bootstrap
+        // global carried the whole op table: __bootstrap.core.ops).
         let mut iso = V8Isolate::new();
         let kinds = iso
             .eval(
@@ -608,17 +677,37 @@ mod tests {
                  typeof Bun, typeof XMLHttpRequest, typeof WebSocket, \
                  typeof Worker, typeof navigator, typeof location, \
                  typeof setTimeout, typeof importScripts, \
-                 typeof localStorage, typeof WebAssembly, typeof SharedArrayBuffer].join(',')",
+                 typeof localStorage, typeof WebAssembly, typeof SharedArrayBuffer, \
+                 typeof __bootstrap, typeof __infra].join(',')",
             )
             .unwrap();
         assert_eq!(
             kinds,
             "undefined,undefined,undefined,undefined,undefined,undefined,\
              undefined,undefined,undefined,undefined,undefined,undefined,\
-             undefined,undefined,undefined",
+             undefined,undefined,undefined,undefined,undefined",
             "host surface leaked into bare eval"
         );
-        // Page JS: same closed surface through the DOM binding.
+        // Direct op dispatch must be unreachable, not just unlisted:
+        // both spellings of the op table throw instead of dispatching.
+        assert_eq!(
+            iso.eval(
+                "(() => { try { return typeof __bootstrap.core.ops; } \
+                 catch (e) { return e.name; } })()"
+            )
+            .unwrap(),
+            "ReferenceError"
+        );
+        assert_eq!(
+            iso.eval("Object.keys(globalThis).filter(k => k.startsWith('__')).join(',')")
+                .unwrap(),
+            ""
+        );
+        // Guard persists on the reused runtime (second eval, same isolate).
+        assert_eq!(iso.eval("typeof __bootstrap").unwrap(), "undefined");
+        // Page JS: same closed surface through the DOM binding, while the
+        // allowlisted DOM/console surface (closure-captured ops) still
+        // works after the guard deleted the globals.
         let out = iso
             .run_page(
                 "<body><p id=x></p><script>\
@@ -627,18 +716,26 @@ mod tests {
                   typeof Bun, typeof XMLHttpRequest, typeof WebSocket, \
                   typeof Worker, typeof navigator, typeof location, \
                   typeof setTimeout, typeof importScripts, \
-                  typeof localStorage, typeof WebAssembly, typeof SharedArrayBuffer].join(',');</script></body>",
+                  typeof localStorage, typeof WebAssembly, typeof SharedArrayBuffer, \
+                  typeof __bootstrap, typeof __infra].join(',');\
+                 console.log('dom-after-guard=' + document.querySelectorAll('p').length);\
+                 try { __bootstrap.core.ops.op_dom_bootstrap(); \
+                       document.title = 'OPS-LEAKED'; } \
+                 catch (e) { document.title = 'ops-blocked:' + e.name; }\
+                 </script></body>",
             )
             .unwrap();
         assert!(
             out.body_text.contains(
                 "undefined,undefined,undefined,undefined,undefined,undefined,\
                  undefined,undefined,undefined,undefined,undefined,undefined,\
-                 undefined,undefined,undefined"
+                 undefined,undefined,undefined,undefined,undefined"
             ),
             "host surface leaked into page JS: {}",
             out.body_text
         );
+        assert_eq!(out.title, "ops-blocked:ReferenceError", "title={}", out.title);
+        assert_eq!(out.console, vec!["log: dom-after-guard=1".to_string()]);
         assert!(out.script_errors.is_empty(), "{:?}", out.script_errors);
     }
 

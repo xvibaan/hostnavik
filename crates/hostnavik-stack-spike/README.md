@@ -18,6 +18,15 @@ anywhere in the world, can evaluate it honestly, try it, and contribute.
 > JavaScript in it expecting browser-grade isolation. A sandboxed
 > renderer process is planned but not built yet.
 
+## Where this crate lives
+
+In the repository, this crate lives under `crates/hostnavik-stack-spike/`.
+It is separate from the merged crate at the repository root, and the two
+have separate status: a feature, fix, or measurement in one does not
+automatically apply to the other. The status numbers and claims in this
+README describe this crate only; see the root crate's own README for its
+status.
+
 ## Current status (honest)
 
 - **Page parity: 7/42** on our internal feature-parity checklist. The
@@ -26,9 +35,10 @@ anywhere in the world, can evaluate it honestly, try it, and contribute.
   combined build on 2026-12-14. The other 35 rows are still open or
   partial; this is early work, not a finished browser.
 - **Security hardening: P0 list open (0/15 closed).** See the
-  trusted-JavaScript warning above. A fresh verifier found the V8
-  bootstrap object still reachable from page JavaScript; do not run
-  untrusted pages.
+  trusted-JavaScript warning above. Hardening of the V8 bootstrap
+  surface is in progress; until a combined build passes independent
+  verification, assume bootstrap internals may still be reachable from
+  page JavaScript and do not run untrusted pages.
 - **DOM binding: in progress.** Connecting page JavaScript to the Rust
   DOM (`document.title`, `textContent`, `innerHTML`, `querySelector`,
   `createElement`, `appendChild`, `console.*`, and friends, behind the
@@ -83,10 +93,10 @@ anywhere in the world, can evaluate it honestly, try it, and contribute.
   above); `outerHTML` code has landed but is not counted as done until
   the combined build passes a real page test and the checklist is
   re-measured.
-- Verified network navigation: plain-HTTP fetch code exists but is
-  still in progress (see above) and is not yet counted in parity;
-  HTTPS loading does not exist yet. Anything not implemented returns
-  an explicit, labelled error — stubs are never faked.
+- HTTPS loading: it does not exist yet and is refused with a clear
+  error (plain-HTTP served-page loading is the parity row counted
+  above). Anything not implemented returns an explicit, labelled
+  error — stubs are never faked.
 - CSS (none yet; layout uses tag-based block rules only).
 - Events, input (mouse/keyboard), cookies/storage, forms in the page
   JavaScript surface, iframes, WebGL, PDF, and most other browser
@@ -114,6 +124,9 @@ downloads a prebuilt V8 static library, so the first `v8` build needs
 network access and produces a much larger binary).
 
 ```sh
+# From the repository root, enter this crate first
+cd crates/hostnavik-stack-spike
+
 # Run the tests (default build, no V8)
 cargo test
 
