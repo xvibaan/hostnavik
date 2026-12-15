@@ -1,0 +1,13 @@
+[package]
+name = "hostnavik-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HostNavik layout (taffy), font rasterization (fontdue), painting (tiny-skia), PNG screenshot, and pure-Rust PDF export."
+
+[dependencies]
+hostnavik-dom = { path = "../hostnavik-dom" }
+taffy.workspace = true
+tiny-skia.workspace = true
+fontdue.workspace = true
+serde.workspace = true

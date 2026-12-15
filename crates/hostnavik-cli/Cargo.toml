@@ -1,0 +1,19 @@
+[package]
+name = "hostnavik-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified HostNavik CLI: fetch, parallel scrape, WebSocket CDP server, MCP stdio server, and benchmark/soak harness."
+
+[[bin]]
+name = "hostnavik"
+path = "src/main.rs"
+
+[dependencies]
+hostnavik-core = { path = "../hostnavik-core" }
+hostnavik-dom = { path = "../hostnavik-dom" }
+hostnavik-render = { path = "../hostnavik-render" }
+hostnavik-worker = { path = "../hostnavik-worker" }
+hostnavik-cdp = { path = "../hostnavik-cdp" }
+tokio.workspace = true
+serde_json.workspace = true

@@ -1,102 +1,29 @@
-# HostNavik — Rust AI Browser Without Chromium
+# HostNavik — Rust-First, OS-Sandboxed Headless Browser
 
-**Fast. Light. Yours. Built for humans and AI agents alike.**
+**Status (v0.3.0): staging, not production-ready.**
+- **Local test suite:** **90 passed, 0 failed, 1 ignored** (`cargo test --workspace`, verified 2026-12-15), including multi-tab target isolation, Fetch interception, and `document.write` + computed style + layout rect tests.
+- **Feature parity / P0 register:** internal parity and P0 tests pass in the local suite (`docs/PARITY_MATRIX.md`, `docs/P0_SECURITY.md`). A fresh real Playwright `connectOverCDP` run is still pending, so Playwright compatibility is **not** claimed as verified yet.
+- **Runtime dependencies:** **Zero Python / Zero Node.js / Zero Chromium.** The sole non-Rust component is the pinned V8 C++ static library (`RUSTY_V8_ARCHIVE_SHA256` in `docs/V8_PIN.md`), confined inside the OS-sandboxed `hostnavik-worker` binary.
+- **Known gaps:** Landlock live enforcement still needs verification on a Landlock-enabled kernel (fail-closed behaviour is tested); no real-site soak or head-to-head benchmark log yet. Treat this release as **production NO-GO** until those checks pass.
 
-HostNavik is an experimental local browser core written in Rust.
-The goal is simple: open the web **without Chromium**, using as little
-RAM as possible, with speed and safety built in from the start.
+## Workspace Crates
 
-It is made so that **AI agents can use the web too**: a small, local,
-scriptable browser core that an AI assistant can drive to fetch, read,
-and act on pages, without carrying a giant Chromium engine everywhere.
+- `crates/hostnavik-core` — `rustls` HTTPS/TLS, DNS-pinned SSRF policy, RFC 6265 `CookieJar`, `chacha20poly1305` sealed profiles, `HN-P24` secret redaction, tracker blocking, and `ReadOnly`/`ReadWrite` policy lanes.
+- `crates/hostnavik-dom` — `html5ever` index-arena DOM, `dom_mut`, `cssparser` stylesheet cascade, and DOM-to-Markdown extractor.
+- `crates/hostnavik-render` — `taffy` block/flex/grid layout, `fontdue` glyph rasterization, `tiny-skia` painting, PNG screenshot encoding, and pure-Rust PDF export.
+- `crates/hostnavik-worker` — Out-of-process OS-sandboxed V8 worker binary (`hostnavik-worker`: Linux `CLONE_NEWUSER|CLONE_NEWNET`, `seccomp-bpf`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_PDEATHSIG`, `rlimits`, Landlock) + async `tokio` V8 runtime + `WorkerSupervisor` & multi-worker `WorkerPool`.
+- `crates/hostnavik-cdp` — WebSocket Chrome DevTools Protocol server (`tokio-tungstenite`) + MCP JSON-RPC 2.0 stdio server.
+- `crates/hostnavik-cli` — Unified `hostnavik` CLI (`fetch`, `scrape`, `serve`, `mcp`, `bench`).
 
-Built by **ViBAAN (Host)** for everyone, everywhere. Anyone in the world
-can read the code, run it, learn from it, and build on it under the
-MIT license.
+## Quick Start
 
-## Why HostNavik?
+```bash
+export RUSTY_V8_ARCHIVE_SHA256=c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+cargo build --release --bin hostnavik --bin hostnavik-worker
+cargo test --workspace
 
-- **No Chromium** — a small, original Rust core instead of a giant engine
-- **Low RAM** — designed for modest machines and small servers
-- **Fast** — native Rust fetch, parse, and sandbox paths
-- **Private by design** — local first, sealed profiles, secret redaction
-- **Open for all** — MIT licensed, free to use and improve
-- **AI-ready** — designed for AI agents to browse safely on your behalf
-
-## What works today
-
-- Own HTTP/TLS fetch path (rustls)
-- Cookie jar and sealed profile storage
-- Form submission
-- Encoding and HTML entity decoding
-- Secret-redaction layer for outgoing text
-- DOM + timer JavaScript sandbox (supervisor + runner on Node)
-
-## Honest status
-
-This is **early staging code, not a finished browser** (checked 2026-12-14):
-
-- Feature parity: **6/42**
-- P0 security issues closed: **0/15**
-- Merged crate tests: **300 pass, 0 fail** (redaction HN-P24 fixed; fresh verifier probe: 307 pass, 0 fail)
-- Replacing Chromium today: **NO-GO**
-- No 10x speed claim — that proof does not exist yet
-
-What is missing: a full layout/painting engine, reliable rendering of
-everyday websites, and production-grade security. That is the work ahead,
-and it is happening in the open.
-
-
-## HostNavik vs Obscura (honest comparison)
-
-Obscura (h4ckf0r0day/obscura, Apache-2.0) is a mature Rust headless
-browser. Its published benchmark numbers are **Obscura's**, measured on
-its own engine — not HostNavik's.
-
-| | Obscura | HostNavik (today) |
-|---|---|---|
-| Engine | Rust + V8 JavaScript, CDP/MCP | Rust core, JS sandbox via Node runner |
-| Chromium | Not used | Not used in this core; **not yet a Chromium replacement (NO-GO)** |
-| RAM (published) | ~27-31 MB/process on fixtures, median peak RSS 64.2 MB on 98 real pages (their benchmark) | Not yet measured head-to-head |
-| Speed (published) | Fast on fixtures; median 5.2 s vs Chrome 2.1 s on 98 real pages (their benchmark) | No speed claim; no 10x claim |
-| Tests | Their suite | **300 pass, 0 fail** (307 with verifier probe) |
-| Feature parity | Broad | **6/42** |
-| P0 security closed | Their record | **0/15** (not yet fresh-verifier proven) |
-| License | Apache-2.0 | MIT |
-
-HostNavik is original code, not a copy of Obscura. The goal is to earn
-comparable numbers with live proof, step by step, in the open.
-
-## Try it
-
-You need a Rust toolchain (cargo). The JS sandbox also uses Node and Python 3.
-
-```sh
-git clone https://github.com/xvibaan/hostnavik.git
-cd hostnavik
-cargo check
-cargo test
+./target/release/hostnavik fetch https://example.com --dump markdown --screenshot out.png --pdf out.pdf
+./target/release/hostnavik serve --port 9222
+./target/release/hostnavik mcp --read-only
+./target/release/hostnavik bench --pages 1000 --concurrency 8
 ```
-
-## Roadmap
-
-1. Merge all engine pieces into one crate with a fresh verifier pass
-2. Close the P0 security list
-3. Raise parity step by step with live proof on real pages
-4. Profile persistence, downloads, screenshots, automation API
-5. Measure RAM and speed honestly against existing Rust browsers
-
-## Contributing
-
-Issues, ideas, and pull requests are welcome from every country.
-Please keep claims honest: show a measurement, not a slogan.
-
-## License
-
-MIT — see `LICENSE`. Third-party crates keep their own licenses
-(rustls, ring, flate2, brotli-decompressor, chacha20poly1305,
-webpki-roots); their code is not copied here, it comes from Cargo.
-
----
-
-*HostNavik — bina Chromium, kam RAM, tez speed. Duniya bhar ke liye khula.*

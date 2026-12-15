@@ -1,0 +1,19 @@
+[package]
+name = "hostnavik-cdp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HostNavik WebSocket CDP server (Playwright/Puppeteer compatible) and MCP stdio server."
+
+[dependencies]
+hostnavik-core = { path = "../hostnavik-core" }
+hostnavik-dom = { path = "../hostnavik-dom" }
+hostnavik-render = { path = "../hostnavik-render" }
+hostnavik-worker = { path = "../hostnavik-worker" }
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+url.workspace = true
