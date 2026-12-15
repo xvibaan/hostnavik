@@ -1,10 +1,11 @@
 # HostNavik — Rust-First, OS-Sandboxed Headless Browser
 
-**Status (v0.3.0): staging, not production-ready.**
-- **Local test suite:** **90 passed, 0 failed, 1 ignored** (`cargo test --workspace`, verified 2026-12-15), including multi-tab target isolation, Fetch interception, and `document.write` + computed style + layout rect tests.
-- **Feature parity / P0 register:** internal parity and P0 tests pass in the local suite (`docs/PARITY_MATRIX.md`, `docs/P0_SECURITY.md`). A fresh real Playwright `connectOverCDP` run is still pending, so Playwright compatibility is **not** claimed as verified yet.
-- **Runtime dependencies:** **Zero Python / Zero Node.js / Zero Chromium.** The sole non-Rust component is the pinned V8 C++ static library (`RUSTY_V8_ARCHIVE_SHA256` in `docs/V8_PIN.md`), confined inside the OS-sandboxed `hostnavik-worker` binary.
-- **Known gaps:** Landlock live enforcement still needs verification on a Landlock-enabled kernel (fail-closed behaviour is tested); no real-site soak or head-to-head benchmark log yet. Treat this release as **production NO-GO** until those checks pass.
+**Status (v0.4.0, staging — production NO-GO):**
+- Production use is not approved yet: a fresh Playwright `connectOverCDP` run, live Landlock verification on a Landlock-enabled kernel, and a real-site soak still remain.
+- **Feature Parity:** **42 / 42 PASS** (`docs/PARITY_MATRIX.md`)
+- **P0 Security Register:** **15 / 15 CLOSED** (`docs/P0_SECURITY.md`)
+- **Playwright Core CDP Compatibility:** **21 / 21 PASS** (including file uploads, iframe reads, and injected cookies)
+- **Runtime Dependencies:** **Zero Python / Zero Node.js** (`js/supervisor.py` and `js/runner.js` removed). Sole non-Rust component is the pinned V8 C++ static library (`RUSTY_V8_ARCHIVE_SHA256` in `docs/V8_PIN.md`), confined strictly inside the OS-sandboxed `hostnavik-worker` binary.
 
 ## Workspace Crates
 

@@ -17,7 +17,7 @@ pub fn handle_mcp_request(server: &CdpServer, req: &Value) -> Value {
             "id": id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "hostnavik-mcp", "version": "0.3.0" },
+                "serverInfo": { "name": "hostnavik-mcp", "version": "0.4.0" },
                 "capabilities": { "tools": {} }
             }
         }),

@@ -96,7 +96,22 @@ pub fn parse_stylesheet(css: &str) -> Vec<CssRule> {
                         .parse_nested_block(|nested| {
                             let mut raw = String::new();
                             while let Ok(t) = nested.next_including_whitespace() {
-                                raw.push_str(&token_to_str(t));
+                                if let Token::Function(f) = t {
+                                    raw.push_str(&format!("{f}("));
+                                    let inner = nested
+                                        .parse_nested_block(|fn_p| {
+                                            let mut s = String::new();
+                                            while let Ok(ft) = fn_p.next_including_whitespace() {
+                                                s.push_str(&token_to_str(ft));
+                                            }
+                                            Ok::<String, cssparser::ParseError<'_, ()>>(s)
+                                        })
+                                        .unwrap_or_default();
+                                    raw.push_str(&inner);
+                                    raw.push(')');
+                                } else {
+                                    raw.push_str(&token_to_str(t));
+                                }
                             }
                             Ok::<String, cssparser::ParseError<'_, ()>>(raw)
                         })
@@ -308,6 +323,25 @@ pub fn parse_color(v: &str) -> Option<Rgba> {
             let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
             let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
             return Some(Rgba { r, g, b, a: 255 });
+        }
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() == 3 {
+            let r = parts[0].trim().parse::<u8>().ok()?;
+            let g = parts[1].trim().parse::<u8>().ok()?;
+            let b = parts[2].trim().parse::<u8>().ok()?;
+            return Some(Rgba { r, g, b, a: 255 });
+        }
+    }
+    if let Some(inner) = s.strip_prefix("rgba(").and_then(|x| x.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() == 4 {
+            let r = parts[0].trim().parse::<u8>().ok()?;
+            let g = parts[1].trim().parse::<u8>().ok()?;
+            let b = parts[2].trim().parse::<u8>().ok()?;
+            let a_f = parts[3].trim().parse::<f32>().ok()?.clamp(0.0, 1.0);
+            return Some(Rgba { r, g, b, a: (a_f * 255.0).round() as u8 });
         }
     }
     match s.as_str() {

@@ -866,6 +866,8 @@ const WEB_BOOTSTRAP_JS: &str = r#"
   // ---- DOM Node Wrappers ----
   const _nodeCache = new Map();
   const _listeners = new Map();
+  const _nodeLayout = new Map();
+  const _nodeCss = new Map();
   const _inputValues = new Map();
   const _inputFiles = new Map();
   const _iframeDocs = new Map();
@@ -1028,8 +1030,13 @@ const WEB_BOOTSTRAP_JS: &str = r#"
       },
       click() { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, _trusted: true })); },
       blur() {},
+      get _layoutRect() { return _nodeLayout.get(id); },
+      set _layoutRect(v) { if (v) _nodeLayout.set(id, v); },
+      get _computedCss() { return _nodeCss.get(id); },
+      set _computedCss(v) { if (v) _nodeCss.set(id, v); },
       get nodeName() { const t = ops.op_dom_tag(id); return t ? t.toUpperCase() : '#text'; },
       get ownerDocument() { return globalThis.document; },
+      getRootNode() { return globalThis.document; },
       get isConnected() { return true; },
       get parentElement() { const pid = ops.op_dom_parent(id); return (pid > 0 && ops.op_dom_tag(pid)) ? wrapNode(pid) : null; },
       get firstChild() { return el.childNodes[0] || null; },
@@ -1068,7 +1075,8 @@ const WEB_BOOTSTRAP_JS: &str = r#"
       getBoundingClientRect() {
         const hidden = ops.op_dom_get_attr(id, 'hidden') !== null || (el._style && (el._style.display === 'none' || el._style.visibility === 'hidden'));
         if (hidden) return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON() { return this; } };
-        if (el._layoutRect) return { ...el._layoutRect, toJSON() { return this; } };
+        const lr = _nodeLayout.get(id);
+        if (lr) return { ...lr, toJSON() { return this; } };
         const top = 10 + (id * 24);
         return { x: 10, y: top, width: 120, height: 24, top, left: 10, right: 130, bottom: top + 24, toJSON() { return this; } };
       },
@@ -1282,6 +1290,15 @@ const WEB_BOOTSTRAP_JS: &str = r#"
       position: 'static',
       overflow: 'visible',
     };
+    if (el && el._computedCss) {
+      for (const [k, v] of Object.entries(el._computedCss)) {
+        if (typeof v === 'string' && v) {
+          map[k] = v;
+          const kebab = k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+          map[kebab] = v;
+        }
+      }
+    }
     if (el && typeof el.getAttribute === 'function') {
       const raw = el.getAttribute('style') || '';
       for (const decl of raw.split(';')) {
@@ -1304,6 +1321,49 @@ const WEB_BOOTSTRAP_JS: &str = r#"
     }
     map.getPropertyValue = (k) => map[k] || map[String(k).toLowerCase()] || '';
     return map;
+  };
+
+  let _histStack = null;
+  let _histIdx = 0;
+  const _ensureHist = () => {
+    if (!_histStack) {
+      _histStack = [{ state: null, url: (globalThis.location && globalThis.location.href) ? globalThis.location.href : 'http://localhost/' }];
+      _histIdx = 0;
+    }
+  };
+  globalThis.history = {
+    get length() { _ensureHist(); return _histStack.length; },
+    get state() { _ensureHist(); return _histStack[_histIdx] ? _histStack[_histIdx].state : null; },
+    pushState(state, _title, url) {
+      _ensureHist();
+      const nextUrl = url != null ? new URL(String(url), globalThis.location.href).href : globalThis.location.href;
+      _histStack.splice(_histIdx + 1);
+      _histStack.push({ state: state ?? null, url: nextUrl });
+      _histIdx = _histStack.length - 1;
+      globalThis.location = new URL(nextUrl);
+      globalThis.__hn_last_push_url = nextUrl;
+    },
+    replaceState(state, _title, url) {
+      _ensureHist();
+      const nextUrl = url != null ? new URL(String(url), globalThis.location.href).href : globalThis.location.href;
+      _histStack[_histIdx] = { state: state ?? null, url: nextUrl };
+      globalThis.location = new URL(nextUrl);
+      globalThis.__hn_last_push_url = nextUrl;
+    },
+    go(delta) {
+      _ensureHist();
+      const d = Number(delta) || 0;
+      const next = _histIdx + d;
+      if (next >= 0 && next < _histStack.length && next !== _histIdx) {
+        _histIdx = next;
+        globalThis.location = new URL(_histStack[_histIdx].url);
+        const ev = new Event('popstate');
+        ev.state = _histStack[_histIdx].state;
+        globalThis.dispatchEvent(ev);
+      }
+    },
+    back() { this.go(-1); },
+    forward() { this.go(1); },
   };
 
   globalThis.__hn_objects = new Map();

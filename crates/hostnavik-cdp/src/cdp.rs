@@ -43,6 +43,7 @@ pub struct CdpSessionState {
     pub extra_headers: HashMap<String, String>,
     pub cookies: Vec<CookieEntry>,
     pub local_storage: HashMap<String, String>,
+    pub origin_storage: HashMap<String, HashMap<String, String>>,
     pub session_storage: HashMap<String, String>,
     pub fetch_intercept: bool,
     pub paused_requests: HashMap<String, String>,
@@ -82,10 +83,11 @@ impl Default for CdpSessionState {
             markdown: String::new(),
             viewport_w: 1280,
             viewport_h: 720,
-            user_agent: "HostNavik/0.3.0".into(),
+            user_agent: "HostNavik/0.4.0".into(),
             extra_headers: HashMap::new(),
             cookies: Vec::new(),
             local_storage: HashMap::new(),
+            origin_storage: HashMap::new(),
             session_storage: HashMap::new(),
             fetch_intercept: false,
             paused_requests: HashMap::new(),
@@ -201,7 +203,7 @@ impl CdpServer {
         match method {
             "Browser.getVersion" => Ok(json!({
                 "protocolVersion": "1.3",
-                "product": "HostNavik/0.3.0",
+                "product": "HostNavik/0.4.0",
                 "revision": "rust-first",
                 "userAgent": self.state.lock().unwrap().user_agent,
                 "jsVersion": "V8 158.1.0"
@@ -643,6 +645,24 @@ impl CdpServer {
                     if v.get("__hn_promise").and_then(|x| x.as_bool()) == Some(true) {
                         let finish_expr = format!("globalThis.__hn_finish_pending({return_by_value})");
                         raw = self.eval_in_worker(&finish_expr).map_err(|e| (-32000, e))?;
+                    }
+                }
+                if expr.contains("pushState") || expr.contains("replaceState") {
+                    if let Ok(push_raw) = self.eval_in_worker("globalThis.__hn_last_push_url || ''") {
+                        let pushed = push_raw.trim_matches('"');
+                        if !pushed.is_empty() {
+                            let _ = self.eval_in_worker("globalThis.__hn_last_push_url = ''");
+                            let frame_id = {
+                                let mut st = self.state.lock().unwrap();
+                                st.url = pushed.to_string();
+                                st.target_id.clone()
+                            };
+                            events.push(wrap_ev(
+                                "Page.navigatedWithinDocument",
+                                json!({ "frameId": frame_id, "url": pushed }),
+                                session_id,
+                            ));
+                        }
                     }
                 }
                 Ok(hn_json_to_runtime_reply(&raw))
@@ -1098,7 +1118,10 @@ impl CdpServer {
                 let ev_type = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 let key = params.get("key").and_then(|v| v.as_str()).unwrap_or(text);
-                if matches!(ev_type, "keyDown" | "char") && !text.is_empty() {
+                if matches!(ev_type, "keyDown" | "rawKeyDown") && key == "Enter" {
+                    let js = "(() => { const el = document.activeElement; if (!el || el === document.body) return false; const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }); const ok = el.dispatchEvent(ev); if (ok) { let cur = el; while (cur && cur.tagName !== 'FORM') cur = cur.parentElement; if (cur) { const subEv = new Event('submit', { bubbles: true, cancelable: true }); if (cur.dispatchEvent(subEv) && typeof cur.submit === 'function') cur.submit(); } } return true; })()";
+                    let _ = self.eval_in_worker(js);
+                } else if matches!(ev_type, "keyDown" | "char") && !text.is_empty() {
                     self.insert_text_into_focused(text, key).map_err(|e| (-32000, e))?;
                 }
                 Ok(json!({}))
@@ -1422,7 +1445,14 @@ impl CdpServer {
         }
 
         let (visible_cookies, local_storage, session_storage, vw, vh, ua) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            if st.url != "about:blank" {
+                let prev_orig = origin_str(&st.url);
+                let cur_ls = st.local_storage.clone();
+                st.origin_storage.insert(prev_orig, cur_ls);
+            }
+            let target_orig = origin_str(url);
+            let scoped_ls = st.origin_storage.get(&target_orig).cloned().unwrap_or_default();
             let vc = st
                 .cookies
                 .iter()
@@ -1432,7 +1462,7 @@ impl CdpServer {
                 .join("; ");
             (
                 vc,
-                st.local_storage.clone(),
+                scoped_ls,
                 st.session_storage.clone(),
                 st.viewport_w,
                 st.viewport_h,
@@ -1476,7 +1506,9 @@ impl CdpServer {
             st.title = outcome.title;
             st.body_text = outcome.body_text;
             st.markdown = outcome.markdown;
-            st.local_storage = outcome.local_storage;
+            st.local_storage = outcome.local_storage.clone();
+            let cur_orig = origin_str(url);
+            st.origin_storage.insert(cur_orig, outcome.local_storage);
             st.session_storage = outcome.session_storage;
             st.iframes = iframes;
             for cset in outcome.cookies_set {
@@ -1498,30 +1530,70 @@ impl CdpServer {
             }
             (st.html.clone(), st.viewport_w as f32, st.viewport_h as f32)
         };
-        self.sync_layout_rects_to_worker(&final_html, vw_sync, vh_sync);
+        self.sync_layout_and_styles_to_worker(&final_html, vw_sync, vh_sync);
         Ok(())
     }
 
-    fn sync_layout_rects_to_worker(&self, html: &str, vw: f32, vh: f32) {
+    fn sync_layout_and_styles_to_worker(&self, html: &str, vw: f32, vh: f32) {
         let doc = parse_html(html);
         let boxes = layout_document(&doc, vw, vh);
-        if boxes.is_empty() {
+        let styles = hostnavik_dom::css::compute_styles(&doc);
+        let mut rect_by_node: HashMap<usize, (f32, f32, f32, f32)> = HashMap::new();
+        for b in &boxes {
+            rect_by_node.insert(b.node_id, (b.x, b.y, b.width, b.height));
+        }
+
+        fn walk_dom_styles(
+            doc: &hostnavik_dom::Document,
+            id: usize,
+            styles: &HashMap<usize, hostnavik_dom::css::ComputedStyle>,
+            rects: &HashMap<usize, (f32, f32, f32, f32)>,
+            out: &mut Vec<Value>,
+        ) {
+            if let hostnavik_dom::NodeKind::Element { ref name, .. } = doc.nodes[id].kind {
+                let tag_l = name.local.to_string().to_ascii_lowercase();
+                let cs = styles.get(&id).cloned().unwrap_or_default();
+                let disp = match cs.display {
+                    hostnavik_dom::css::Display::None => "none",
+                    hostnavik_dom::css::Display::Flex => "flex",
+                    hostnavik_dom::css::Display::Grid => "grid",
+                    hostnavik_dom::css::Display::Inline => "inline",
+                    hostnavik_dom::css::Display::Block => "block",
+                };
+                let mut css_obj = json!({
+                    "display": disp,
+                    "color": format!("rgb({}, {}, {})", cs.color.r, cs.color.g, cs.color.b),
+                    "fontSize": format!("{}px", cs.font_size),
+                    "fontWeight": if cs.font_weight_bold { "bold" } else { "normal" },
+                    "opacity": format!("{}", cs.opacity),
+                    "visibility": if cs.visibility_hidden { "hidden" } else { "visible" },
+                });
+                if let Some(bg) = cs.background_color {
+                    css_obj["backgroundColor"] = json!(format!("rgb({}, {}, {})", bg.r, bg.g, bg.b));
+                }
+                let rect = rects.get(&id).copied().unwrap_or((0.0, 0.0, 0.0, 0.0));
+                out.push(json!({
+                    "tag": tag_l,
+                    "x": rect.0,
+                    "y": rect.1,
+                    "w": rect.2,
+                    "h": rect.3,
+                    "css": css_obj
+                }));
+            }
+            for &c in &doc.nodes[id].children {
+                walk_dom_styles(doc, c, styles, rects, out);
+            }
+        }
+
+        let body_id = doc.find_tag("body").unwrap_or(doc.root);
+        let mut payload = Vec::new();
+        walk_dom_styles(&doc, body_id, &styles, &rect_by_node, &mut payload);
+        if payload.is_empty() {
             return;
         }
-        let payload: Vec<Value> = boxes
-            .iter()
-            .map(|b| {
-                json!({
-                    "tag": b.tag.to_ascii_lowercase(),
-                    "x": b.x,
-                    "y": b.y,
-                    "w": b.width,
-                    "h": b.height
-                })
-            })
-            .collect();
         let js = format!(
-            "(function(boxes){{var c={{}},m={{}};for(var i=0;i<boxes.length;i++){{var b=boxes[i];if(b.tag==='body'&&document.body){{document.body._layoutRect={{x:b.x,y:b.y,width:b.w,height:b.h}};continue;}}var k=c[b.tag]||0;c[b.tag]=k+1;if(!m[b.tag])m[b.tag]=document.body?document.body.querySelectorAll(b.tag):[];var el=m[b.tag][k];if(el&&b.w>0&&b.h>0)el._layoutRect={{x:b.x,y:b.y,width:b.w,height:b.h}};}}}})({})",
+            "(function(items){{var c={{}},m={{}};for(var i=0;i<items.length;i++){{var it=items[i];var el=null;if(it.tag==='body'&&document.body){{el=document.body;}}else{{var k=c[it.tag]||0;c[it.tag]=k+1;if(!m[it.tag])m[it.tag]=document.body?document.body.querySelectorAll(it.tag):[];el=m[it.tag][k];}}if(el){{el._computedCss=it.css;if(it.w>0&&it.h>0)el._layoutRect={{x:it.x,y:it.y,width:it.w,height:it.h}};}}}}}})({})",
             Value::Array(payload)
         );
         let _ = self.eval_in_worker(&js);
@@ -1780,7 +1852,7 @@ async fn handle_connection(
         let ws_url = format!("ws://{addr}/devtools/browser/hostnavik");
         let body = if req_str.starts_with("GET /json/version") {
             json!({
-                "Browser": "HostNavik/0.3.0",
+                "Browser": "HostNavik/0.4.0",
                 "Protocol-Version": "1.3",
                 "User-Agent": server.state.lock().unwrap().user_agent,
                 "V8-Version": "158.1.0",
