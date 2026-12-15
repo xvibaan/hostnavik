@@ -13,7 +13,7 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use hostnavik_core::fetch::{ClientConfig, FetchClient, Request as FetchReq};
 use hostnavik_dom::{dom_mut, parse_html};
-use hostnavik_render::{layout_document, render_to_pdf, render_to_png};
+use hostnavik_render::{layout_document, layout_document_with_sheets, render_to_pdf, render_to_png};
 use hostnavik_worker::{IframeSeed, PersistentWorker, SupervisorConfig, WorkerRequest, WorkerSupervisor};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,6 +71,7 @@ pub struct CdpSessionState {
     pub download_path: Option<String>,
     pub bindings: Vec<String>,
     pub init_scripts: Vec<(String, String)>,
+    pub external_css: Vec<String>,
 }
 
 impl Default for CdpSessionState {
@@ -83,7 +84,7 @@ impl Default for CdpSessionState {
             markdown: String::new(),
             viewport_w: 1280,
             viewport_h: 720,
-            user_agent: "HostNavik/0.4.0".into(),
+            user_agent: "HostNavik/0.5.0".into(),
             extra_headers: HashMap::new(),
             cookies: Vec::new(),
             local_storage: HashMap::new(),
@@ -115,6 +116,7 @@ impl Default for CdpSessionState {
             download_path: None,
             bindings: Vec::new(),
             init_scripts: Vec::new(),
+            external_css: Vec::new(),
         }
     }
 }
@@ -203,7 +205,7 @@ impl CdpServer {
         match method {
             "Browser.getVersion" => Ok(json!({
                 "protocolVersion": "1.3",
-                "product": "HostNavik/0.4.0",
+                "product": "HostNavik/0.5.0",
                 "revision": "rust-first",
                 "userAgent": self.state.lock().unwrap().user_agent,
                 "jsVersion": "V8 158.1.0"
@@ -1420,6 +1422,26 @@ impl CdpServer {
             }
         }
 
+        let mut external_css = Vec::new();
+        for link_id in doc.all().into_iter().filter(|&id| doc.tag(id).map(|t| t.eq_ignore_ascii_case("link")).unwrap_or(false)) {
+            let is_stylesheet = doc
+                .attr(link_id, "rel")
+                .map(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("stylesheet")))
+                .unwrap_or(false);
+            if is_stylesheet {
+                if let Some(href) = doc.attr(link_id, "href") {
+                    if let Ok(resolved) = url::Url::parse(url).and_then(|b| b.join(&href)) {
+                        if self.check_network_conditions(resolved.as_str()).is_ok() {
+                            let creq = FetchReq::get();
+                            if let Ok(cresp) = client.fetch(resolved.as_str(), creq) {
+                                external_css.push(String::from_utf8_lossy(&cresp.body).into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut iframes = Vec::new();
         for (node_id, src_opt, srcdoc_opt) in doc.iframes() {
             if let Some(srcdoc) = srcdoc_opt {
@@ -1495,9 +1517,10 @@ impl CdpServer {
         })?;
         *self.worker.lock().unwrap() = Some(pw);
 
-        let (final_html, vw_sync, vh_sync) = {
+        let (final_html, vw_sync, vh_sync, ext_css_sync) = {
             let mut st = self.state.lock().unwrap();
             st.url = url.to_string();
+            st.external_css = external_css;
             st.html = if outcome.html_snapshot.is_empty() {
                 html.to_string()
             } else {
@@ -1528,16 +1551,16 @@ impl CdpServer {
                     }
                 }
             }
-            (st.html.clone(), st.viewport_w as f32, st.viewport_h as f32)
+            (st.html.clone(), st.viewport_w as f32, st.viewport_h as f32, st.external_css.clone())
         };
-        self.sync_layout_and_styles_to_worker(&final_html, vw_sync, vh_sync);
+        self.sync_layout_and_styles_to_worker(&final_html, vw_sync, vh_sync, &ext_css_sync);
         Ok(())
     }
 
-    fn sync_layout_and_styles_to_worker(&self, html: &str, vw: f32, vh: f32) {
+    fn sync_layout_and_styles_to_worker(&self, html: &str, vw: f32, vh: f32, extra_css: &[String]) {
         let doc = parse_html(html);
-        let boxes = layout_document(&doc, vw, vh);
-        let styles = hostnavik_dom::css::compute_styles(&doc);
+        let boxes = layout_document_with_sheets(&doc, vw, vh, extra_css);
+        let styles = hostnavik_dom::css::compute_styles_with_sheets(&doc, extra_css);
         let mut rect_by_node: HashMap<usize, (f32, f32, f32, f32)> = HashMap::new();
         for b in &boxes {
             rect_by_node.insert(b.node_id, (b.x, b.y, b.width, b.height));
@@ -1852,7 +1875,7 @@ async fn handle_connection(
         let ws_url = format!("ws://{addr}/devtools/browser/hostnavik");
         let body = if req_str.starts_with("GET /json/version") {
             json!({
-                "Browser": "HostNavik/0.4.0",
+                "Browser": "HostNavik/0.5.0",
                 "Protocol-Version": "1.3",
                 "User-Agent": server.state.lock().unwrap().user_agent,
                 "V8-Version": "158.1.0",

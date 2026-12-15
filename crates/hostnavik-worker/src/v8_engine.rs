@@ -1076,7 +1076,7 @@ const WEB_BOOTSTRAP_JS: &str = r#"
         const hidden = ops.op_dom_get_attr(id, 'hidden') !== null || (el._style && (el._style.display === 'none' || el._style.visibility === 'hidden'));
         if (hidden) return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON() { return this; } };
         const lr = _nodeLayout.get(id);
-        if (lr) return { ...lr, toJSON() { return this; } };
+        if (lr) return { ...lr, top: lr.y, left: lr.x, right: lr.x + lr.width, bottom: lr.y + lr.height, toJSON() { return this; } };
         const top = 10 + (id * 24);
         return { x: 10, y: top, width: 120, height: 24, top, left: 10, right: 130, bottom: top + 24, toJSON() { return this; } };
       },
@@ -1232,6 +1232,127 @@ const WEB_BOOTSTRAP_JS: &str = r#"
     contains: (other) => Boolean(other && other.isConnected),
     createTreeWalker: (root) => ({ currentNode: root, nextNode() { return null; } }),
     hasFocus: () => true,
+    evaluate(expr, contextNode, _resolver, type, _result) {
+      const root = (contextNode && contextNode.nodeType === 1) ? contextNode : (globalThis.document.documentElement || globalThis.document.body);
+      const matchPred = (el, pred) => {
+        const p = pred.trim();
+        if (!p) return true;
+        if (p.startsWith('not(') && p.endsWith(')')) {
+          return !matchPred(el, p.slice(4, -1));
+        }
+        let m;
+        if ((m = p.match(/^@([a-zA-Z0-9_-]+)\s*=\s*['"]([^'"]*)['"]$/))) {
+          return el.getAttribute(m[1]) === m[2];
+        }
+        if ((m = p.match(/^@([a-zA-Z0-9_-]+)$/))) {
+          return el.getAttribute(m[1]) !== null;
+        }
+        if ((m = p.match(/^contains\(\s*@([a-zA-Z0-9_-]+)\s*,\s*['"]([^'"]*)['"]\s*\)$/))) {
+          const val = el.getAttribute(m[1]);
+          return val !== null && val.includes(m[2]);
+        }
+        if ((m = p.match(/^text\(\)\s*=\s*['"]([^'"]*)['"]$/))) {
+          return (el.textContent || '').trim() === m[1];
+        }
+        if ((m = p.match(/^contains\(\s*text\(\)\s*,\s*['"]([^'"]*)['"]\s*\)$/))) {
+          return (el.textContent || '').includes(m[1]);
+        }
+        return true;
+      };
+      const evalStep = (nodes, axisDesc, step) => {
+        let tag = step;
+        const preds = [];
+        const bracketIdx = step.indexOf('[');
+        if (bracketIdx >= 0) {
+          tag = step.slice(0, bracketIdx) || '*';
+          let rest = step.slice(bracketIdx);
+          const re = /\[([^\]]+)\]/g;
+          let pm;
+          while ((pm = re.exec(rest)) !== null) preds.push(pm[1]);
+        }
+        const tagU = (tag || '*').toUpperCase();
+        const out = [];
+        const seen = new Set();
+        const addIfMatch = (cand) => {
+          if (!cand || cand.nodeType !== 1 || seen.has(cand)) return;
+          if (tagU !== '*' && cand.tagName !== tagU) return;
+          for (const pr of preds) {
+            if (/^\d+$/.test(pr.trim()) || pr.trim() === 'last()') continue;
+            if (!matchPred(cand, pr)) return;
+          }
+          seen.add(cand);
+          out.push(cand);
+        };
+        const collectDesc = (n) => {
+          if (!n || !n.children) return;
+          for (const ch of n.children) {
+            addIfMatch(ch);
+            collectDesc(ch);
+          }
+        };
+        for (const n of nodes) {
+          if (axisDesc) {
+            addIfMatch(n);
+            collectDesc(n);
+          } else if (n && n.children) {
+            for (const ch of n.children) addIfMatch(ch);
+          }
+        }
+        let filtered = out;
+        for (const pr of preds) {
+          const t = pr.trim();
+          if (/^\d+$/.test(t)) {
+            const idx = Number(t) - 1;
+            filtered = (idx >= 0 && idx < filtered.length) ? [filtered[idx]] : [];
+          } else if (t === 'last()') {
+            filtered = filtered.length > 0 ? [filtered[filtered.length - 1]] : [];
+          }
+        }
+        return filtered;
+      };
+      let raw = String(expr || '').trim();
+      let curNodes = [root];
+      if (raw === '.' || raw === './') {
+        curNodes = [root];
+      } else {
+        // Tokenize into (descendant?, step) pairs
+        const steps = [];
+        let i = 0;
+        while (i < raw.length) {
+          let desc = false;
+          if (raw.startsWith('//', i)) { desc = true; i += 2; }
+          else if (raw[i] === '/') { i += 1; }
+          let depth = 0, start = i;
+          while (i < raw.length) {
+            if (raw[i] === '[') depth++;
+            else if (raw[i] === ']') depth = Math.max(0, depth - 1);
+            else if (raw[i] === '/' && depth === 0) break;
+            i++;
+          }
+          const st = raw.slice(start, i);
+          if (st && st !== '.') steps.push({ desc, st });
+        }
+        for (let k = 0; k < steps.length; k++) {
+          const { desc, st } = steps[k];
+          if (k === 0 && !desc && st.toLowerCase() === 'html' && root.tagName === 'HTML') {
+            curNodes = [root];
+            continue;
+          }
+          curNodes = evalStep(curNodes, desc, st);
+        }
+      }
+      let iterIdx = 0;
+      return {
+        resultType: type || 0,
+        snapshotLength: curNodes.length,
+        singleNodeValue: curNodes[0] || null,
+        booleanValue: curNodes.length > 0,
+        numberValue: curNodes.length,
+        stringValue: curNodes[0] ? (curNodes[0].textContent || '') : '',
+        snapshotItem: (idx) => curNodes[idx] || null,
+        iterateNext: () => (iterIdx < curNodes.length ? curNodes[iterIdx++] : null),
+      };
+    },
     _writeBuf: '',
     open() { this._writeBuf = ''; return this; },
     write(s) { this._writeBuf += String(s ?? ''); },
@@ -1281,6 +1402,61 @@ const WEB_BOOTSTRAP_JS: &str = r#"
       return out;
     };
   }
+  globalThis.XPathResult = {
+    ANY_TYPE: 0,
+    NUMBER_TYPE: 1,
+    STRING_TYPE: 2,
+    BOOLEAN_TYPE: 3,
+    UNORDERED_NODE_ITERATOR_TYPE: 4,
+    ORDERED_NODE_ITERATOR_TYPE: 5,
+    UNORDERED_NODE_SNAPSHOT_TYPE: 6,
+    ORDERED_NODE_SNAPSHOT_TYPE: 7,
+    ANY_UNORDERED_NODE_TYPE: 8,
+    FIRST_ORDERED_NODE_TYPE: 9,
+  };
+
+  globalThis.IntersectionObserver = class IntersectionObserver {
+    constructor(cb, opts = {}) { this._cb = cb; this._opts = opts; this._targets = []; }
+    observe(el) {
+      if (!el) return;
+      this._targets.push(el);
+      queueMicrotask(() => {
+        if (typeof this._cb !== 'function') return;
+        const r = el.getBoundingClientRect();
+        const vw = globalThis.innerWidth || 1280;
+        const vh = globalThis.innerHeight || 720;
+        const isIntersecting = r.width > 0 && r.height > 0 && r.right >= 0 && r.bottom >= 0 && r.left <= vw && r.top <= vh;
+        this._cb([{
+          target: el,
+          isIntersecting,
+          intersectionRatio: isIntersecting ? 1 : 0,
+          boundingClientRect: r,
+          intersectionRect: isIntersecting ? r : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 },
+          rootBounds: { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh },
+          time: performance.now ? performance.now() : 0,
+        }], this);
+      });
+    }
+    unobserve(el) { this._targets = this._targets.filter(t => t !== el); }
+    disconnect() { this._targets = []; }
+    takeRecords() { return []; }
+  };
+
+  globalThis.ResizeObserver = class ResizeObserver {
+    constructor(cb) { this._cb = cb; this._targets = []; }
+    observe(el) {
+      if (!el) return;
+      this._targets.push(el);
+      queueMicrotask(() => {
+        if (typeof this._cb !== 'function') return;
+        const r = el.getBoundingClientRect();
+        this._cb([{ target: el, contentRect: r }], this);
+      });
+    }
+    unobserve(el) { this._targets = this._targets.filter(t => t !== el); }
+    disconnect() { this._targets = []; }
+  };
+
   globalThis.getComputedStyle = (el) => {
     const map = {
       display: 'block',

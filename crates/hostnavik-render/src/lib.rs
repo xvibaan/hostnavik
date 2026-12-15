@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use fontdue::{Font, FontSettings};
-use hostnavik_dom::css::{compute_styles, ComputedStyle, Display, FlexDir, Rgba};
+use hostnavik_dom::css::{compute_styles_with_sheets, ComputedStyle, Display, FlexDir, Rgba};
 use hostnavik_dom::{Document, NodeKind};
 use serde::{Deserialize, Serialize};
 use taffy::prelude::*;
@@ -28,7 +28,16 @@ pub struct LayoutBox {
 
 /// Compute layout boxes for a `Document` at the given viewport dimensions.
 pub fn layout_document(doc: &Document, viewport_w: f32, viewport_h: f32) -> Vec<LayoutBox> {
-    let styles = compute_styles(doc);
+    layout_document_with_sheets(doc, viewport_w, viewport_h, &[])
+}
+
+pub fn layout_document_with_sheets(
+    doc: &Document,
+    viewport_w: f32,
+    viewport_h: f32,
+    extra_sheets: &[String],
+) -> Vec<LayoutBox> {
+    let styles = compute_styles_with_sheets(doc, extra_sheets);
     let mut taffy: TaffyTree<usize> = TaffyTree::new();
     let mut dom_to_taffy: HashMap<usize, NodeId> = HashMap::new();
 

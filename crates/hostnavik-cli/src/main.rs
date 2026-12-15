@@ -60,6 +60,9 @@ fn main() {
     let cfg = parse_common_flags(rest);
 
     match sub {
+        "--version" | "version" => {
+            println!("HostNavik/0.5.0");
+        }
         "fetch" => {
             let Some(url) = rest.iter().find(|a| !a.starts_with("--")) else {
                 eprintln!("fetch requires a URL");
@@ -93,6 +96,16 @@ fn main() {
             match dump.as_str() {
                 "text" => println!("{}", st.body_text),
                 "html" => println!("{}", st.html),
+                "assets" => {
+                    let doc = parse_html(&st.html);
+                    for (tag, attr, kind) in [("script", "src", "script"), ("link", "href", "stylesheet"), ("img", "src", "image"), ("iframe", "src", "iframe")] {
+                        for id in doc.all().into_iter().filter(|&id| doc.tag(id).map(|t| t.eq_ignore_ascii_case(tag)).unwrap_or(false)) {
+                            if let Some(u) = doc.attr(id, attr) {
+                                println!("{}", json!({ "kind": kind, "url": u }));
+                            }
+                        }
+                    }
+                }
                 "json" => println!(
                     "{}",
                     json!({

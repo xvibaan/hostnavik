@@ -422,7 +422,14 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, val: &str) {
 
 /// Compute cascaded styles for all nodes in a `Document`.
 pub fn compute_styles(doc: &Document) -> HashMap<usize, ComputedStyle> {
+    compute_styles_with_sheets(doc, &[])
+}
+
+pub fn compute_styles_with_sheets(doc: &Document, extra_sheets: &[String]) -> HashMap<usize, ComputedStyle> {
     let mut rules = Vec::new();
+    for sheet in extra_sheets {
+        rules.extend(parse_stylesheet(sheet));
+    }
     for sheet in doc.inline_styles() {
         rules.extend(parse_stylesheet(&sheet));
     }
