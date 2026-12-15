@@ -23,6 +23,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HarEntry {
+    pub started_unix_ms: u64,
+    pub url: String,
+    pub method: String,
+    pub status: u16,
+    pub duration_ms: u64,
+    pub body_bytes: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CookieEntry {
     pub name: String,
     pub value: String,
@@ -74,6 +84,8 @@ pub struct CdpSessionState {
     pub bindings: Vec<String>,
     pub init_scripts: Vec<(String, String)>,
     pub external_css: Vec<String>,
+    pub har_recording: bool,
+    pub har_entries: Vec<HarEntry>,
 }
 
 impl Default for CdpSessionState {
@@ -86,7 +98,7 @@ impl Default for CdpSessionState {
             markdown: String::new(),
             viewport_w: 1280,
             viewport_h: 720,
-            user_agent: "HostNavik/0.8.0".into(),
+            user_agent: "HostNavik/0.9.0".into(),
             extra_headers: HashMap::new(),
             cookies: Vec::new(),
             local_storage: HashMap::new(),
@@ -119,6 +131,8 @@ impl Default for CdpSessionState {
             bindings: Vec::new(),
             init_scripts: Vec::new(),
             external_css: Vec::new(),
+            har_recording: false,
+            har_entries: Vec::new(),
         }
     }
 }
@@ -332,6 +346,23 @@ impl CdpServer {
         reaped
     }
 
+    pub fn start_har(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.har_recording = true;
+        st.har_entries.clear();
+    }
+
+    pub fn stop_har(&self) -> Value {
+        let mut st = self.state.lock().unwrap();
+        st.har_recording = false;
+        build_har_json(&st.har_entries)
+    }
+
+    pub fn export_har(&self) -> Value {
+        let st = self.state.lock().unwrap();
+        build_har_json(&st.har_entries)
+    }
+
     pub fn metrics_json(&self) -> Value {
         let per_target_proxies = self
             .extra_targets
@@ -341,7 +372,7 @@ impl CdpServer {
             .filter(|c| c.config.proxy_url.is_some())
             .count();
         json!({
-            "version": "0.8.0",
+            "version": "0.9.0",
             "worker_pid": self.worker_pid(),
             "worker_rss_kb": self.worker_rss_kb(),
             "worker_eval_count": self.worker_eval_count(),
@@ -419,7 +450,7 @@ impl CdpServer {
         match method {
             "Browser.getVersion" => Ok(json!({
                 "protocolVersion": "1.3",
-                "product": "HostNavik/0.8.0",
+                "product": "HostNavik/0.9.0",
                 "revision": "rust-first",
                 "userAgent": self.state.lock().unwrap().user_agent,
                 "jsVersion": "V8 158.1.0"
@@ -427,6 +458,12 @@ impl CdpServer {
             "Browser.close" => Ok(json!({})),
             "HostNavik.getMetrics" => Ok(self.metrics_json()),
             "HostNavik.reapIdleWorkers" => Ok(json!({ "reaped": self.reap_idle_workers() })),
+            "HostNavik.startHar" => {
+                self.start_har();
+                Ok(json!({ "recording": true }))
+            }
+            "HostNavik.stopHar" => Ok(self.stop_har()),
+            "HostNavik.getHar" => Ok(self.export_har()),
             "Browser.getWindowBounds" => {
                 let st = self.state.lock().unwrap();
                 Ok(json!({ "bounds": { "left": 0, "top": 0, "width": st.viewport_w, "height": st.viewport_h, "windowState": "normal" } }))
@@ -1616,9 +1653,28 @@ impl CdpServer {
                 req.headers.push(("Cookie".into(), cookie_hdr));
             }
         }
+        let nav_t0 = std::time::Instant::now();
         let resp = client
             .fetch(url, req)
             .map_err(|e| format!("navigate fetch failed: {:?}", e.kind))?;
+        let nav_ms = nav_t0.elapsed().as_millis() as u64;
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.har_recording {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                st.har_entries.push(HarEntry {
+                    started_unix_ms: now_ms,
+                    url: url.to_string(),
+                    method: "GET".into(),
+                    status: resp.status,
+                    duration_ms: nav_ms,
+                    body_bytes: resp.body.len(),
+                });
+            }
+        }
         let html = String::from_utf8_lossy(&resp.body).into_owned();
         let final_url = resp.final_url.clone();
         self.load_html(&final_url, &html)?;
@@ -2132,7 +2188,7 @@ async fn handle_connection(
         let ws_url = format!("ws://{addr}/devtools/browser/hostnavik");
         let body = if req_str.starts_with("GET /json/version") {
             json!({
-                "Browser": "HostNavik/0.8.0",
+                "Browser": "HostNavik/0.9.0",
                 "Protocol-Version": "1.3",
                 "User-Agent": server.state.lock().unwrap().user_agent,
                 "V8-Version": "158.1.0",
@@ -2280,4 +2336,32 @@ fn hn_json_to_remote_object(raw: &str) -> Value {
         }
     }
     to_remote_object(raw)
+}
+
+fn build_har_json(entries: &[HarEntry]) -> Value {
+    let har_entries: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            json!({
+                "startedDateTime": format!("{}", e.started_unix_ms),
+                "time": e.duration_ms,
+                "request": {
+                    "method": e.method,
+                    "url": e.url,
+                    "httpVersion": "HTTP/1.1"
+                },
+                "response": {
+                    "status": e.status,
+                    "bodySize": e.body_bytes
+                }
+            })
+        })
+        .collect();
+    json!({
+        "log": {
+            "version": "1.2",
+            "creator": { "name": "HostNavik", "version": "0.9.0" },
+            "entries": har_entries
+        }
+    })
 }

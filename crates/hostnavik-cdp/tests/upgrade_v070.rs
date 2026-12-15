@@ -238,7 +238,7 @@ fn v070_version_and_mcp_policy_status() {
     let srv = Arc::new(CdpServer::new(cfg));
 
     let ver = srv.dispatch_command(&json!({ "id": 1, "method": "Browser.getVersion" }));
-    assert_eq!(ver["result"]["product"], "HostNavik/0.8.0");
+    assert_eq!(ver["result"]["product"], "HostNavik/0.9.0");
 
     let resp = handle_mcp_request(&srv, &json!({
         "jsonrpc": "2.0",
@@ -248,7 +248,7 @@ fn v070_version_and_mcp_policy_status() {
     }));
     let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
     let val: serde_json::Value = serde_json::from_str(txt).unwrap();
-    assert_eq!(val["version"], "0.8.0");
+    assert_eq!(val["version"], "0.9.0");
     assert_eq!(val["worker_max_rss_mb"], 256);
     assert_eq!(val["worker_max_evals"], 50);
     assert_eq!(val["recycled_workers"], 0);

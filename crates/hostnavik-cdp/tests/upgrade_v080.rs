@@ -92,7 +92,7 @@ fn v080_authenticated_http_proxy_and_per_target_proxy() {
     assert_eq!(child.state.lock().unwrap().title, "AuthProxyOK");
 
     let metrics = srv.dispatch_command(&json!({ "id": 2, "method": "HostNavik.getMetrics" }));
-    assert_eq!(metrics["result"]["version"], "0.8.0");
+    assert_eq!(metrics["result"]["version"], "0.9.0");
     assert_eq!(metrics["result"]["per_target_proxies"], 1);
 }
 

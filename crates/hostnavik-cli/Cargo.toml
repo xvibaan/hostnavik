@@ -17,3 +17,4 @@ hostnavik-worker = { path = "../hostnavik-worker" }
 hostnavik-cdp = { path = "../hostnavik-cdp" }
 tokio.workspace = true
 serde_json.workspace = true
+libc.workspace = true

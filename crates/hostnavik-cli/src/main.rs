@@ -116,7 +116,7 @@ fn main() {
         .find(|(_, a)| {
             matches!(
                 a.as_str(),
-                "fetch" | "scrape" | "serve" | "mcp" | "bench" | "--version" | "version"
+                "fetch" | "scrape" | "serve" | "mcp" | "bench" | "doctor" | "--version" | "version"
             )
         })
         .map(|(i, _)| i)
@@ -129,7 +129,52 @@ fn main() {
 
     match sub {
         "--version" | "version" => {
-            println!("HostNavik/0.8.0");
+            println!("HostNavik/0.9.0");
+        }
+        "doctor" => {
+            let exe = env::current_exe().ok();
+            let size_bytes = exe
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let landlock_abi = {
+                #[cfg(target_os = "linux")]
+                {
+                    let res = unsafe {
+                        libc::syscall(
+                            libc::SYS_landlock_create_ruleset,
+                            std::ptr::null::<libc::c_void>(),
+                            0usize,
+                            1u32,
+                        )
+                    };
+                    if res >= 0 { Some(res as i64) } else { None }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    None::<i64>
+                }
+            };
+            println!(
+                "{}",
+                json!({
+                    "version": "HostNavik/0.9.0",
+                    "single_binary_multicall": true,
+                    "binary_path": exe.map(|p| p.display().to_string()),
+                    "binary_size_mb": ((size_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                    "cpu_cores": cpus,
+                    "v8_version": "158.1.0",
+                    "landlock_kernel_supported": landlock_abi.is_some(),
+                    "landlock_abi_version": landlock_abi,
+                    "seccomp_rlimit_supported": cfg!(target_os = "linux"),
+                    "mcp_tools_count": 20,
+                    "features": ["single-binary", "landlock+seccomp+rlimit", "aead-encrypted-profiles", "per-target-proxy", "socks5-rfc1929", "shadow-dom", "custom-elements", "crypto-subtle-sha256", "sse-eventsource", "har-1.2"]
+                })
+            );
         }
         "fetch" => {
             let Some(url) = rest
@@ -164,10 +209,20 @@ fn main() {
                 }
             }
 
+            let har_out = flag_value(rest, "--har");
             let srv = CdpServer::new(cfg);
+            if har_out.is_some() {
+                srv.start_har();
+            }
             if let Err(e) = srv.navigate_url(url) {
                 eprintln!("fetch error: {e}");
                 std::process::exit(1);
+            }
+            if let Some(ref har_path) = har_out {
+                let har_val = srv.stop_har();
+                if let Ok(s) = serde_json::to_string_pretty(&har_val) {
+                    let _ = std::fs::write(har_path, s);
+                }
             }
             if let Some(expr) = eval_expr {
                 let r = srv.dispatch_command(&json!({
@@ -441,7 +496,7 @@ fn run_bench(mut cfg: SupervisorConfig, pages: usize, concurrency: usize) {
     println!(
         "{}",
         json!({
-            "version": "HostNavik/0.8.0",
+            "version": "HostNavik/0.9.0",
             "pages": pages,
             "ok": ok,
             "concurrency": concurrency,

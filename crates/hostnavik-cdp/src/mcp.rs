@@ -21,7 +21,7 @@ pub fn handle_mcp_request(server: &CdpServer, req: &Value) -> Value {
             "id": id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "hostnavik-mcp", "version": "0.8.0" },
+                "serverInfo": { "name": "hostnavik-mcp", "version": "0.9.0" },
                 "capabilities": { "tools": {} }
             }
         }),
@@ -48,7 +48,8 @@ pub fn handle_mcp_request(server: &CdpServer, req: &Value) -> Value {
                     { "name": "screenshot", "description": "Alias for browser_screenshot" },
                     { "name": "pdf", "description": "Alias for browser_pdf" },
                     { "name": "eval", "description": "Alias for browser_evaluate" },
-                    { "name": "policy_status", "description": "Report active SSRF, lane policy, proxy, and OS sandbox posture" }
+                    { "name": "policy_status", "description": "Report active SSRF, lane policy, proxy, and OS sandbox posture" },
+                    { "name": "browser_har", "description": "Start, stop, or dump HAR 1.2 network recording", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["start", "stop", "dump"] } } } }
                 ]
             }
         }),
@@ -198,7 +199,7 @@ pub fn handle_mcp_request(server: &CdpServer, req: &Value) -> Value {
                     Ok(r.get("result").cloned().unwrap_or(json!({})))
                 }
                 "policy_status" => Ok(json!({
-                    "version": "0.8.0",
+                    "version": "0.9.0",
                     "worker_pid": server.worker_pid(),
                     "worker_rss_kb": server.worker_rss_kb(),
                     "recycled_workers": server.recycled_worker_count(),
@@ -215,6 +216,17 @@ pub fn handle_mcp_request(server: &CdpServer, req: &Value) -> Value {
                     "block_trackers": server.config.lane_policy.block_trackers,
                     "proxy_configured": server.config.proxy_url.is_some()
                 })),
+                "browser_har" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("dump");
+                    match action {
+                        "start" => {
+                            server.start_har();
+                            Ok(json!({ "recording": true }))
+                        }
+                        "stop" => Ok(server.stop_har()),
+                        _ => Ok(server.export_har()),
+                    }
+                }
                 _ => Err(format!("unknown MCP tool: {name}")),
             };
             match res {
@@ -270,7 +282,7 @@ pub async fn run_mcp_http(server: Arc<CdpServer>, listener: TcpListener) -> io::
             }
             let raw = String::from_utf8_lossy(&buf[..n]);
             let (status, body_str) = if raw.starts_with("GET /health") {
-                ("200 OK", json!({ "status": "ok", "server": "hostnavik-mcp", "version": "0.8.0" }).to_string())
+                ("200 OK", json!({ "status": "ok", "server": "hostnavik-mcp", "version": "0.9.0" }).to_string())
             } else {
                 let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("").trim();
                 match serde_json::from_str::<Value>(body_part) {

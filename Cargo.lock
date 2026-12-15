@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "hostnavik-cdp"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -897,20 +897,21 @@ dependencies = [
 
 [[package]]
 name = "hostnavik-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "hostnavik-cdp",
  "hostnavik-core",
  "hostnavik-dom",
  "hostnavik-render",
  "hostnavik-worker",
+ "libc",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "hostnavik-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "brotli-decompressor",
  "chacha20poly1305",
@@ -923,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "hostnavik-dom"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cssparser",
  "html5ever",
@@ -933,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "hostnavik-render"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "fontdue",
  "hostnavik-dom",
@@ -944,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "hostnavik-worker"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64",
  "deno_core",
