@@ -615,6 +615,7 @@ impl FetchClient {
         }
 
         let mut via_http_proxy = false;
+        let mut http_proxy_auth_b64: Option<String> = None;
         let socket: TcpStream = if let Some(ref proxy_str) = config.proxy_url {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -622,7 +623,7 @@ impl FetchClient {
             }
             let timeout = config.connect_timeout.min(remaining);
             let is_socks5 = proxy_str.starts_with("socks5://") || proxy_str.starts_with("socks5h://");
-            let host_port = proxy_str
+            let authority = proxy_str
                 .trim_start_matches("http://")
                 .trim_start_matches("https://")
                 .trim_start_matches("socks5://")
@@ -630,6 +631,13 @@ impl FetchClient {
                 .split('/')
                 .next()
                 .unwrap_or("");
+            let (proxy_creds, host_port): (Option<(&str, &str)>, &str) =
+                if let Some((userinfo, hp)) = authority.rsplit_once('@') {
+                    let (u, p) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+                    (Some((u, p)), hp)
+                } else {
+                    (None, authority)
+                };
             let p_addr = host_port
                 .to_socket_addrs()
                 .map_err(|e| NetError::new(ErrorKind::Connect, format!("proxy resolve fail: {e}")))?
@@ -640,13 +648,42 @@ impl FetchClient {
             let _ = s.set_read_timeout(Some(timeout));
             let _ = s.set_write_timeout(Some(timeout));
             if is_socks5 {
-                // RFC 1928 SOCKS5 no-auth handshake + CONNECT
-                s.write_all(&[0x05, 0x01, 0x00])
-                    .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 greet fail: {e}")))?;
+                // RFC 1928 SOCKS5 handshake + optional RFC 1929 Username/Password auth
+                if proxy_creds.is_some() {
+                    s.write_all(&[0x05, 0x02, 0x00, 0x02])
+                        .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 greet fail: {e}")))?;
+                } else {
+                    s.write_all(&[0x05, 0x01, 0x00])
+                        .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 greet fail: {e}")))?;
+                }
                 let mut g_resp = [0u8; 2];
                 s.read_exact(&mut g_resp)
                     .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 greet read fail: {e}")))?;
-                if g_resp != [0x05, 0x00] {
+                if g_resp[0] != 0x05 {
+                    return Err(NetError::new(ErrorKind::Connect, "socks5 invalid version"));
+                }
+                if g_resp[1] == 0x02 {
+                    let (u, p) = proxy_creds
+                        .ok_or_else(|| NetError::new(ErrorKind::Connect, "socks5 requires credentials"))?;
+                    let (ub, pb) = (u.as_bytes(), p.as_bytes());
+                    if ub.len() > 255 || pb.len() > 255 {
+                        return Err(NetError::new(ErrorKind::Connect, "socks5 credentials too long"));
+                    }
+                    let mut auth_pkt = Vec::with_capacity(3 + ub.len() + pb.len());
+                    auth_pkt.push(0x01);
+                    auth_pkt.push(ub.len() as u8);
+                    auth_pkt.extend_from_slice(ub);
+                    auth_pkt.push(pb.len() as u8);
+                    auth_pkt.extend_from_slice(pb);
+                    s.write_all(&auth_pkt)
+                        .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 auth write fail: {e}")))?;
+                    let mut a_resp = [0u8; 2];
+                    s.read_exact(&mut a_resp)
+                        .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 auth read fail: {e}")))?;
+                    if a_resp[1] != 0x00 {
+                        return Err(NetError::new(ErrorKind::Connect, "socks5 auth rejected"));
+                    }
+                } else if g_resp[1] != 0x00 {
                     return Err(NetError::new(ErrorKind::Connect, "socks5 auth method rejected"));
                 }
                 let mut req_pkt = vec![0x05, 0x01, 0x00];
@@ -692,13 +729,16 @@ impl FetchClient {
                 s.read_exact(&mut discard)
                     .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 tail read: {e}")))?;
             } else if matches!(url.scheme, Scheme::Https) {
-                // HTTP CONNECT tunnel for HTTPS
+                // HTTP CONNECT tunnel for HTTPS (with optional Proxy-Authorization: Basic)
                 let target = format!("{}:{}", url.host.display(), url.port);
-                let conn_req = format!("CONNECT {target} HTTP/1.1
-Host: {target}
-Proxy-Connection: Keep-Alive
-
-");
+                let auth_hdr = if let Some((u, p)) = proxy_creds {
+                    format!("Proxy-Authorization: Basic {}\r\n", basic_b64(&format!("{u}:{p}")))
+                } else {
+                    String::new()
+                };
+                let conn_req = format!(
+                    "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: Keep-Alive\r\n{auth_hdr}\r\n"
+                );
                 s.write_all(conn_req.as_bytes())
                     .map_err(|e| NetError::new(ErrorKind::Connect, format!("http proxy CONNECT write fail: {e}")))?;
                 let mut buf = [0u8; 1024];
@@ -710,6 +750,9 @@ Proxy-Connection: Keep-Alive
                 }
             } else {
                 via_http_proxy = true;
+                if let Some((u, p)) = proxy_creds {
+                    http_proxy_auth_b64 = Some(basic_b64(&format!("{u}:{p}")));
+                }
             }
             s
         } else {
@@ -759,6 +802,9 @@ Proxy-Connection: Keep-Alive
         let mut headers = req.headers.clone();
         if let Some(cookie) = cookie_header {
             headers.push(("Cookie".to_string(), cookie.to_string()));
+        }
+        if let Some(ref b64) = http_proxy_auth_b64 {
+            headers.push(("Proxy-Authorization".to_string(), format!("Basic {b64}")));
         }
         // Ek decoder cap ke saath maujood hai, isliye br+gzip+deflate
         // maangna surakshit hai (wire cap + decoded cap dono lage hain).
@@ -955,4 +1001,21 @@ mod header_strip_tests {
             "upgrade par strip nahi"
         );
     }
+}
+
+fn basic_b64(input: &str) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+    }
+    out
 }

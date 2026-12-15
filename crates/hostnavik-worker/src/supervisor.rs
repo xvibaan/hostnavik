@@ -34,8 +34,10 @@ pub struct SupervisorConfig {
     pub stealth: bool,
     pub proxy_url: Option<String>,
     pub user_data_dir: Option<PathBuf>,
+    pub profile_key: Option<String>,
     pub worker_max_rss_mb: Option<u64>,
     pub worker_max_evals: Option<u64>,
+    pub worker_idle_ttl_secs: Option<u64>,
 }
 
 impl Default for SupervisorConfig {
@@ -54,8 +56,10 @@ impl Default for SupervisorConfig {
             stealth: false,
             proxy_url: None,
             user_data_dir: None,
+            profile_key: None,
             worker_max_rss_mb: None,
             worker_max_evals: None,
+            worker_idle_ttl_secs: None,
         }
     }
 }
@@ -449,6 +453,7 @@ pub struct PersistentWorker {
     stdin: std::process::ChildStdin,
     reader: BufReader<std::process::ChildStdout>,
     next_eval_id: u64,
+    last_used: Instant,
     supervisor: WorkerSupervisor,
 }
 
@@ -545,6 +550,7 @@ impl PersistentWorker {
                 stdin,
                 reader,
                 next_eval_id: 1,
+                last_used: Instant::now(),
                 supervisor: WorkerSupervisor::new(sup.config.clone()),
             },
             outcome,
@@ -553,6 +559,17 @@ impl PersistentWorker {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn idle_secs(&self) -> u64 {
+        self.last_used.elapsed().as_secs()
+    }
+
+    pub fn is_idle_expired(&self) -> bool {
+        if let Some(ttl) = self.supervisor.config.worker_idle_ttl_secs {
+            return self.last_used.elapsed() >= Duration::from_secs(ttl);
+        }
+        false
     }
 
     pub fn eval_count(&self) -> u64 {
@@ -599,6 +616,7 @@ impl PersistentWorker {
     }
 
     pub fn eval(&mut self, expression: &str) -> Result<EvalSnapshot, String> {
+        self.last_used = Instant::now();
         let eid = self.next_eval_id;
         self.next_eval_id += 1;
         let frame = serde_json::to_string(&BrokerToWorker::Eval {

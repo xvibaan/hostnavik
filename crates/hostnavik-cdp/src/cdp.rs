@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use futures_util::{SinkExt, StreamExt};
 use hostnavik_core::fetch::{ClientConfig, FetchClient, Request as FetchReq};
 use hostnavik_dom::{dom_mut, parse_html};
@@ -84,7 +86,7 @@ impl Default for CdpSessionState {
             markdown: String::new(),
             viewport_w: 1280,
             viewport_h: 720,
-            user_agent: "HostNavik/0.7.0".into(),
+            user_agent: "HostNavik/0.8.0".into(),
             extra_headers: HashMap::new(),
             cookies: Vec::new(),
             local_storage: HashMap::new(),
@@ -125,6 +127,56 @@ impl Default for CdpSessionState {
 struct PersistedProfile {
     cookies: Vec<CookieEntry>,
     origin_storage: HashMap<String, HashMap<String, String>>,
+    #[serde(default)]
+    session_storage: HashMap<String, String>,
+    #[serde(default)]
+    viewport_w: Option<u32>,
+    #[serde(default)]
+    viewport_h: Option<u32>,
+    #[serde(default)]
+    user_agent: Option<String>,
+}
+
+fn derive_profile_key_32(passphrase: &str) -> [u8; 32] {
+    // Domain-separated iterative mixing into 32-byte key for ChaCha20-Poly1305
+    let mut out = [0u8; 32];
+    let domain = b"hostnavik-profile-aead-v1:";
+    let mut state: [u64; 4] = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+    ];
+    for round in 0u64..1024 {
+        for &b in domain.iter().chain(passphrase.as_bytes().iter()) {
+            let x = (b as u64).wrapping_add(round.wrapping_mul(0x9e3779b97f4a7c15));
+            state[0] = state[0].wrapping_add(x).rotate_left(13) ^ state[3];
+            state[1] = state[1].wrapping_mul(0xbf58476d1ce4e5b9) ^ state[0].rotate_right(7);
+            state[2] = state[2].wrapping_add(state[1]).rotate_left(19);
+            state[3] = state[3].wrapping_mul(0x94d049bb133111eb) ^ state[2].rotate_right(11);
+        }
+    }
+    for (i, w) in state.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn random_nonce_12() -> [u8; 12] {
+    let mut n = [0u8; 12];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut n).is_ok() {
+            return n;
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    n[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+    n[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+    n
 }
 
 pub struct CdpServer {
@@ -140,11 +192,37 @@ impl CdpServer {
     pub fn new(config: SupervisorConfig) -> Self {
         let mut init_state = CdpSessionState::default();
         if let Some(ref dir) = config.user_data_dir {
-            let path = dir.join("storage.json");
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(prof) = serde_json::from_str::<PersistedProfile>(&raw) {
-                    init_state.cookies = prof.cookies;
-                    init_state.origin_storage = prof.origin_storage;
+            let loaded: Option<PersistedProfile> = if let Some(ref key_str) = config.profile_key {
+                let enc_path = dir.join("storage.enc");
+                std::fs::read(&enc_path).ok().and_then(|bytes| {
+                    if bytes.len() <= 12 {
+                        return None;
+                    }
+                    let key_bytes = derive_profile_key_32(key_str);
+                    let cipher = ChaCha20Poly1305::new(&Key::from(key_bytes));
+                    let nonce_arr: [u8; 12] = bytes[..12].try_into().ok()?;
+                    let nonce = Nonce::from(nonce_arr);
+                    let plain = cipher.decrypt(&nonce, &bytes[12..]).ok()?;
+                    serde_json::from_slice::<PersistedProfile>(&plain).ok()
+                })
+            } else {
+                let path = dir.join("storage.json");
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<PersistedProfile>(&raw).ok())
+            };
+            if let Some(prof) = loaded {
+                init_state.cookies = prof.cookies;
+                init_state.origin_storage = prof.origin_storage;
+                init_state.session_storage = prof.session_storage;
+                if let Some(vw) = prof.viewport_w {
+                    init_state.viewport_w = vw;
+                }
+                if let Some(vh) = prof.viewport_h {
+                    init_state.viewport_h = vh;
+                }
+                if let Some(ua) = prof.user_agent {
+                    init_state.user_agent = ua;
                 }
             }
         }
@@ -173,9 +251,30 @@ impl CdpServer {
             PersistedProfile {
                 cookies: st.cookies.clone(),
                 origin_storage,
+                session_storage: st.session_storage.clone(),
+                viewport_w: Some(st.viewport_w),
+                viewport_h: Some(st.viewport_h),
+                user_agent: Some(st.user_agent.clone()),
             }
         };
-        if let Ok(json_str) = serde_json::to_string_pretty(&prof) {
+        if let Some(ref key_str) = self.config.profile_key {
+            if let Ok(plain) = serde_json::to_vec(&prof) {
+                let key_bytes = derive_profile_key_32(key_str);
+                let cipher = ChaCha20Poly1305::new(&Key::from(key_bytes));
+                let nonce_bytes = random_nonce_12();
+                if let Ok(ct) = cipher.encrypt(&Nonce::from(nonce_bytes), plain.as_slice()) {
+                    let mut blob = Vec::with_capacity(12 + ct.len());
+                    blob.extend_from_slice(&nonce_bytes);
+                    blob.extend_from_slice(&ct);
+                    let tmp = dir.join("storage.enc.tmp");
+                    let dst = dir.join("storage.enc");
+                    if std::fs::write(&tmp, blob).is_ok() {
+                        let _ = std::fs::rename(&tmp, &dst);
+                        let _ = std::fs::remove_file(dir.join("storage.json"));
+                    }
+                }
+            }
+        } else if let Ok(json_str) = serde_json::to_string_pretty(&prof) {
             let tmp = dir.join("storage.json.tmp");
             let dst = dir.join("storage.json");
             if std::fs::write(&tmp, json_str).is_ok() {
@@ -188,9 +287,71 @@ impl CdpServer {
         self.worker.lock().unwrap().as_ref().map(|w| w.pid())
     }
 
+    pub fn worker_rss_kb(&self) -> Option<u64> {
+        self.worker.lock().unwrap().as_ref().and_then(|w| w.rss_kb())
+    }
+
+    pub fn worker_eval_count(&self) -> u64 {
+        self.worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|w| w.eval_count())
+            .unwrap_or(0)
+    }
+
     pub fn recycled_worker_count(&self) -> u64 {
         self.recycled_workers
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Proactively reaps any idle worker that exceeded `worker_idle_ttl_secs`.
+    pub fn reap_idle_workers(&self) -> u64 {
+        let mut reaped = 0u64;
+        {
+            let mut w_guard = self.worker.lock().unwrap();
+            if let Some(ref pw) = *w_guard {
+                if pw.is_idle_expired() {
+                    *w_guard = None;
+                    self.recycled_workers
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    reaped += 1;
+                }
+            }
+        }
+        let children: Vec<Arc<CdpServer>> = self
+            .extra_targets
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for c in children {
+            reaped += c.reap_idle_workers();
+        }
+        reaped
+    }
+
+    pub fn metrics_json(&self) -> Value {
+        let per_target_proxies = self
+            .extra_targets
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.config.proxy_url.is_some())
+            .count();
+        json!({
+            "version": "0.8.0",
+            "worker_pid": self.worker_pid(),
+            "worker_rss_kb": self.worker_rss_kb(),
+            "worker_eval_count": self.worker_eval_count(),
+            "recycled_workers": self.recycled_worker_count(),
+            "encrypted_profile": self.config.profile_key.is_some(),
+            "worker_idle_ttl_secs": self.config.worker_idle_ttl_secs,
+            "worker_max_rss_mb": self.config.worker_max_rss_mb,
+            "worker_max_evals": self.config.worker_max_evals,
+            "per_target_proxies": per_target_proxies
+        })
     }
 
     /// Dispatch a CDP JSON-RPC command and return `(response_json, events_to_emit)`.
@@ -258,12 +419,14 @@ impl CdpServer {
         match method {
             "Browser.getVersion" => Ok(json!({
                 "protocolVersion": "1.3",
-                "product": "HostNavik/0.7.0",
+                "product": "HostNavik/0.8.0",
                 "revision": "rust-first",
                 "userAgent": self.state.lock().unwrap().user_agent,
                 "jsVersion": "V8 158.1.0"
             })),
             "Browser.close" => Ok(json!({})),
+            "HostNavik.getMetrics" => Ok(self.metrics_json()),
+            "HostNavik.reapIdleWorkers" => Ok(json!({ "reaped": self.reap_idle_workers() })),
             "Browser.getWindowBounds" => {
                 let st = self.state.lock().unwrap();
                 Ok(json!({ "bounds": { "left": 0, "top": 0, "width": st.viewport_w, "height": st.viewport_h, "windowState": "normal" } }))
@@ -354,7 +517,13 @@ impl CdpServer {
                 let tid = format!("hostnavik-target-{n}");
                 let sid = format!("hostnavik-session-{n}");
                 let parent_auto_attach = self.state.lock().unwrap().auto_attach;
-                let child = Arc::new(CdpServer::new(self.config.clone()));
+                let mut child_cfg = self.config.clone();
+                if let Some(p) = params.get("proxyServer").and_then(|v| v.as_str()) {
+                    if !p.trim().is_empty() {
+                        child_cfg.proxy_url = Some(p.trim().to_string());
+                    }
+                }
+                let child = Arc::new(CdpServer::new(child_cfg));
                 {
                     let mut cst = child.state.lock().unwrap();
                     cst.target_id = tid.clone();
@@ -1963,7 +2132,7 @@ async fn handle_connection(
         let ws_url = format!("ws://{addr}/devtools/browser/hostnavik");
         let body = if req_str.starts_with("GET /json/version") {
             json!({
-                "Browser": "HostNavik/0.7.0",
+                "Browser": "HostNavik/0.8.0",
                 "Protocol-Version": "1.3",
                 "User-Agent": server.state.lock().unwrap().user_agent,
                 "V8-Version": "158.1.0",

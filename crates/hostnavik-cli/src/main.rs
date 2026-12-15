@@ -56,6 +56,16 @@ fn parse_common_flags(args: &[String]) -> SupervisorConfig {
     if let Some(dir) = flag_value(args, "--user-data-dir") {
         cfg.user_data_dir = Some(std::path::PathBuf::from(dir));
     }
+    if let Some(key) = flag_value(args, "--profile-key").or_else(|| env::var("HOSTNAVIK_PROFILE_KEY").ok()) {
+        if !key.is_empty() {
+            cfg.profile_key = Some(key);
+        }
+    }
+    if let Some(ttl) = flag_value(args, "--worker-idle-ttl") {
+        if let Ok(secs) = ttl.parse::<u64>() {
+            cfg.worker_idle_ttl_secs = Some(secs);
+        }
+    }
     if let Some(rss) = flag_value(args, "--worker-max-rss") {
         if let Ok(mb) = rss.parse::<u64>() {
             cfg.worker_max_rss_mb = Some(mb);
@@ -119,7 +129,7 @@ fn main() {
 
     match sub {
         "--version" | "version" => {
-            println!("HostNavik/0.7.0");
+            println!("HostNavik/0.8.0");
         }
         "fetch" => {
             let Some(url) = rest
@@ -431,7 +441,7 @@ fn run_bench(mut cfg: SupervisorConfig, pages: usize, concurrency: usize) {
     println!(
         "{}",
         json!({
-            "version": "HostNavik/0.7.0",
+            "version": "HostNavik/0.8.0",
             "pages": pages,
             "ok": ok,
             "concurrency": concurrency,
