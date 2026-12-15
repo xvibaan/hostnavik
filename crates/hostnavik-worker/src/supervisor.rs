@@ -32,6 +32,7 @@ pub struct SupervisorConfig {
     pub nofile_limit: u64,
     pub cpu_limit_secs: u64,
     pub stealth: bool,
+    pub proxy_url: Option<String>,
 }
 
 impl Default for SupervisorConfig {
@@ -48,6 +49,7 @@ impl Default for SupervisorConfig {
             nofile_limit: 64,
             cpu_limit_secs: 5,
             stealth: false,
+            proxy_url: None,
         }
     }
 }

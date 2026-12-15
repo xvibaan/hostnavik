@@ -84,7 +84,7 @@ impl Default for CdpSessionState {
             markdown: String::new(),
             viewport_w: 1280,
             viewport_h: 720,
-            user_agent: "HostNavik/0.5.0".into(),
+            user_agent: "HostNavik/0.6.0".into(),
             extra_headers: HashMap::new(),
             cookies: Vec::new(),
             local_storage: HashMap::new(),
@@ -205,7 +205,7 @@ impl CdpServer {
         match method {
             "Browser.getVersion" => Ok(json!({
                 "protocolVersion": "1.3",
-                "product": "HostNavik/0.5.0",
+                "product": "HostNavik/0.6.0",
                 "revision": "rust-first",
                 "userAgent": self.state.lock().unwrap().user_agent,
                 "jsVersion": "V8 158.1.0"
@@ -1369,6 +1369,7 @@ impl CdpServer {
         let client = FetchClient::new(ClientConfig {
             policy: self.config.net_policy.clone(),
             user_agent: Some(ua),
+            proxy_url: self.config.proxy_url.clone(),
             ..Default::default()
         })
         .map_err(|e| format!("client init: {e}"))?;
@@ -1401,6 +1402,7 @@ impl CdpServer {
         let doc = parse_html(html);
         let client = FetchClient::new(ClientConfig {
             policy: self.config.net_policy.clone(),
+            proxy_url: self.config.proxy_url.clone(),
             ..Default::default()
         })
         .map_err(|e| format!("client init: {e}"))?;
@@ -1875,7 +1877,7 @@ async fn handle_connection(
         let ws_url = format!("ws://{addr}/devtools/browser/hostnavik");
         let body = if req_str.starts_with("GET /json/version") {
             json!({
-                "Browser": "HostNavik/0.5.0",
+                "Browser": "HostNavik/0.6.0",
                 "Protocol-Version": "1.3",
                 "User-Agent": server.state.lock().unwrap().user_agent,
                 "V8-Version": "158.1.0",

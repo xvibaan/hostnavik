@@ -1,6 +1,6 @@
 # HostNavik — Rust-First, OS-Sandboxed Headless Browser
 
-**Status (v0.5.0, staging — production NO-GO):**
+**Status (v0.6.0, staging — production NO-GO):**
 - **Feature Parity:** **42 / 42 PASS** (`docs/PARITY_MATRIX.md`)
 - **P0 Security Register:** **15 / 15 CLOSED** (`docs/P0_SECURITY.md`)
 - **Playwright Core CDP Compatibility:** **21 / 21 PASS** (including file uploads, iframe reads, and injected cookies)

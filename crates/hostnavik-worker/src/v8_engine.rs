@@ -1769,7 +1769,7 @@ pub fn execute_page_in_v8(
     let vw = if req.viewport_w > 0 { req.viewport_w } else { 1280 };
     let vh = if req.viewport_h > 0 { req.viewport_h } else { 720 };
     let nav_js = format!(
-        "globalThis.location = new URL({loc_json}); globalThis.innerWidth = {vw}; globalThis.innerHeight = {vh}; globalThis.navigator = {{ userAgent: {ua_json}, webdriver: false, language: 'en-US', languages: ['en-US', 'en'], platform: 'Linux x86_64', hardwareConcurrency: 4 }};"
+        "globalThis.location = new URL({loc_json}); globalThis.innerWidth = {vw}; globalThis.innerHeight = {vh}; globalThis.navigator = {{ userAgent: {ua_json}, webdriver: false, language: 'en-US', languages: ['en-US', 'en'], platform: 'Linux x86_64', hardwareConcurrency: 4, plugins: [{{ name: 'Chrome PDF Plugin' }}, {{ name: 'Chromium PDF Viewer' }}] }}; globalThis.chrome = {{ runtime: {{}} }};"
     );
 
     if let Err(e) = runtime.execute_script("<hostnavik-bootstrap>", WEB_BOOTSTRAP_JS) {
@@ -2139,7 +2139,7 @@ pub fn execute_page_in_v8_session(
     let vw = if req.viewport_w > 0 { req.viewport_w } else { 1280 };
     let vh = if req.viewport_h > 0 { req.viewport_h } else { 720 };
     let nav_js = format!(
-        "globalThis.location = new URL({loc_json}); globalThis.innerWidth = {vw}; globalThis.innerHeight = {vh}; globalThis.navigator = {{ userAgent: {ua_json}, webdriver: false, language: 'en-US', languages: ['en-US', 'en'], platform: 'Linux x86_64', hardwareConcurrency: 4 }};"
+        "globalThis.location = new URL({loc_json}); globalThis.innerWidth = {vw}; globalThis.innerHeight = {vh}; globalThis.navigator = {{ userAgent: {ua_json}, webdriver: false, language: 'en-US', languages: ['en-US', 'en'], platform: 'Linux x86_64', hardwareConcurrency: 4, plugins: [{{ name: 'Chrome PDF Plugin' }}, {{ name: 'Chromium PDF Viewer' }}] }}; globalThis.chrome = {{ runtime: {{}} }};"
     );
 
     if let Err(e) = runtime.execute_script("<hostnavik-bootstrap>", WEB_BOOTSTRAP_JS) {

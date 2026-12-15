@@ -52,6 +52,7 @@
 //! JS parat `crate::js` isi ek raaste ke upar hai (fix6 merge).
 
 use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -86,6 +87,7 @@ pub struct ClientConfig {
     /// Extra CA roots (DER). Default khaali. Test/enterprise ke liye.
     pub extra_root_certs_der: Vec<Vec<u8>>,
     pub user_agent: Option<String>,
+    pub proxy_url: Option<String>,
 }
 
 impl Default for ClientConfig {
@@ -100,6 +102,7 @@ impl Default for ClientConfig {
             max_request_body_bytes: 1024 * 1024,
             extra_root_certs_der: Vec::new(),
             user_agent: None,
+            proxy_url: None,
         }
     }
 }
@@ -586,60 +589,161 @@ impl FetchClient {
                 ));
             }
         }
-        // Address: IP literal seedha check; hostname DNS ke SAARE jawab
-        // validate (ek bhi private = block), phir validated IP par pin.
-        let addrs: Vec<IpAddr> = match &url.host {
+        // SSRF check on target host first (always enforced before direct or proxied connect)
+        let mut direct_addrs: Vec<IpAddr> = Vec::new();
+        match &url.host {
             Host::Ip(ip) => {
                 check_ip(*ip, policy)?;
-                vec![*ip]
+                direct_addrs.push(*ip);
             }
             Host::Name(name) => {
                 check_hostname(name)?;
-                let resolved: Vec<IpAddr> = (name.as_str(), url.port)
-                    .to_socket_addrs()
-                    .map_err(|e| NetError::new(ErrorKind::Dns, format!("DNS fail (kind: {:?}, host chhapa nahi)", e.kind())))?
-                    .map(|sa| sa.ip())
-                    .collect();
-                let mut uniq: Vec<IpAddr> = Vec::new();
-                for ip in resolved {
-                    if !uniq.contains(&ip) {
-                        uniq.push(ip);
+                if config.proxy_url.is_none() {
+                    let resolved: Vec<IpAddr> = (name.as_str(), url.port)
+                        .to_socket_addrs()
+                        .map_err(|e| NetError::new(ErrorKind::Dns, format!("DNS fail (kind: {:?}, host chhapa nahi)", e.kind())))?
+                        .map(|sa| sa.ip())
+                        .collect();
+                    for ip in resolved {
+                        if !direct_addrs.contains(&ip) {
+                            direct_addrs.push(ip);
+                        }
                     }
-                }
-                check_resolved(&uniq, policy)?;
-                uniq
-            }
-        };
-        let mut last_err: Option<NetError> = None;
-        let mut socket: Option<TcpStream> = None;
-        for ip in &addrs {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(NetError::new(ErrorKind::Timeout, "connect se pehle deadline khatam"));
-            }
-            let timeout = config.connect_timeout.min(remaining);
-            match TcpStream::connect_timeout(&std::net::SocketAddr::new(*ip, url.port), timeout) {
-                Ok(s) => {
-                    socket = Some(s);
-                    break;
-                }
-                Err(e) => {
-                    let kind = if e.kind() == std::io::ErrorKind::TimedOut {
-                        ErrorKind::Timeout
-                    } else {
-                        ErrorKind::Connect
-                    };
-                    last_err = Some(NetError::new(
-                        kind,
-                        format!("connect {ip}:{} fail: {e}", url.port),
-                    ));
+                    check_resolved(&direct_addrs, policy)?;
                 }
             }
         }
-        let socket = socket.ok_or_else(|| {
-            last_err
-                .unwrap_or_else(|| NetError::new(ErrorKind::Connect, "koi address connect nahi hua"))
-        })?;
+
+        let mut via_http_proxy = false;
+        let socket: TcpStream = if let Some(ref proxy_str) = config.proxy_url {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(NetError::new(ErrorKind::Timeout, "proxy connect deadline expired"));
+            }
+            let timeout = config.connect_timeout.min(remaining);
+            let is_socks5 = proxy_str.starts_with("socks5://") || proxy_str.starts_with("socks5h://");
+            let host_port = proxy_str
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .trim_start_matches("socks5://")
+                .trim_start_matches("socks5h://")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let p_addr = host_port
+                .to_socket_addrs()
+                .map_err(|e| NetError::new(ErrorKind::Connect, format!("proxy resolve fail: {e}")))?
+                .next()
+                .ok_or_else(|| NetError::new(ErrorKind::Connect, "proxy address empty"))?;
+            let mut s = TcpStream::connect_timeout(&p_addr, timeout)
+                .map_err(|e| NetError::new(ErrorKind::Connect, format!("proxy connect fail: {e}")))?;
+            let _ = s.set_read_timeout(Some(timeout));
+            let _ = s.set_write_timeout(Some(timeout));
+            if is_socks5 {
+                // RFC 1928 SOCKS5 no-auth handshake + CONNECT
+                s.write_all(&[0x05, 0x01, 0x00])
+                    .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 greet fail: {e}")))?;
+                let mut g_resp = [0u8; 2];
+                s.read_exact(&mut g_resp)
+                    .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 greet read fail: {e}")))?;
+                if g_resp != [0x05, 0x00] {
+                    return Err(NetError::new(ErrorKind::Connect, "socks5 auth method rejected"));
+                }
+                let mut req_pkt = vec![0x05, 0x01, 0x00];
+                match &url.host {
+                    Host::Ip(IpAddr::V4(v4)) => {
+                        req_pkt.push(0x01);
+                        req_pkt.extend_from_slice(&v4.octets());
+                    }
+                    Host::Ip(IpAddr::V6(v6)) => {
+                        req_pkt.push(0x04);
+                        req_pkt.extend_from_slice(&v6.octets());
+                    }
+                    Host::Name(name) => {
+                        let nb = name.as_bytes();
+                        if nb.len() > 255 {
+                            return Err(NetError::new(ErrorKind::Connect, "socks5 host too long"));
+                        }
+                        req_pkt.push(0x03);
+                        req_pkt.push(nb.len() as u8);
+                        req_pkt.extend_from_slice(nb);
+                    }
+                }
+                req_pkt.extend_from_slice(&url.port.to_be_bytes());
+                s.write_all(&req_pkt)
+                    .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 connect write fail: {e}")))?;
+                let mut hdr = [0u8; 4];
+                s.read_exact(&mut hdr)
+                    .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 connect read fail: {e}")))?;
+                if hdr[0] != 0x05 || hdr[1] != 0x00 {
+                    return Err(NetError::new(ErrorKind::Connect, format!("socks5 connect status {}", hdr[1])));
+                }
+                let skip = match hdr[3] {
+                    0x01 => 4 + 2,
+                    0x04 => 16 + 2,
+                    0x03 => {
+                        let mut l = [0u8; 1];
+                        s.read_exact(&mut l).map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 atyp read: {e}")))?;
+                        (l[0] as usize) + 2
+                    }
+                    _ => return Err(NetError::new(ErrorKind::Connect, "socks5 unknown atyp")),
+                };
+                let mut discard = vec![0u8; skip];
+                s.read_exact(&mut discard)
+                    .map_err(|e| NetError::new(ErrorKind::Connect, format!("socks5 tail read: {e}")))?;
+            } else if matches!(url.scheme, Scheme::Https) {
+                // HTTP CONNECT tunnel for HTTPS
+                let target = format!("{}:{}", url.host.display(), url.port);
+                let conn_req = format!("CONNECT {target} HTTP/1.1
+Host: {target}
+Proxy-Connection: Keep-Alive
+
+");
+                s.write_all(conn_req.as_bytes())
+                    .map_err(|e| NetError::new(ErrorKind::Connect, format!("http proxy CONNECT write fail: {e}")))?;
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf)
+                    .map_err(|e| NetError::new(ErrorKind::Connect, format!("http proxy CONNECT read fail: {e}")))?;
+                let status_line = String::from_utf8_lossy(&buf[..n]);
+                if !status_line.contains(" 200") {
+                    return Err(NetError::new(ErrorKind::Connect, "http proxy CONNECT rejected"));
+                }
+            } else {
+                via_http_proxy = true;
+            }
+            s
+        } else {
+            let mut last_err: Option<NetError> = None;
+            let mut sock_opt: Option<TcpStream> = None;
+            for ip in &direct_addrs {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(NetError::new(ErrorKind::Timeout, "connect se pehle deadline khatam"));
+                }
+                let timeout = config.connect_timeout.min(remaining);
+                match TcpStream::connect_timeout(&std::net::SocketAddr::new(*ip, url.port), timeout) {
+                    Ok(s) => {
+                        sock_opt = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        let kind = if e.kind() == std::io::ErrorKind::TimedOut {
+                            ErrorKind::Timeout
+                        } else {
+                            ErrorKind::Connect
+                        };
+                        last_err = Some(NetError::new(
+                            kind,
+                            format!("connect {ip}:{} fail: {e}", url.port),
+                        ));
+                    }
+                }
+            }
+            sock_opt.ok_or_else(|| {
+                last_err
+                    .unwrap_or_else(|| NetError::new(ErrorKind::Connect, "koi address connect nahi hua"))
+            })?
+        };
         let _ = socket.set_nodelay(true);
         let remaining = deadline.saturating_duration_since(Instant::now());
         let sock_timeout = config.read_timeout.min(remaining).max(Duration::from_millis(1));
@@ -658,9 +762,14 @@ impl FetchClient {
         }
         // Ek decoder cap ke saath maujood hai, isliye br+gzip+deflate
         // maangna surakshit hai (wire cap + decoded cap dono lage hain).
+        let req_target = if via_http_proxy {
+            format!("http://{host_header}{}", url.request_target())
+        } else {
+            url.request_target()
+        };
         let request_bytes = build_request_with_ua(
             &req.method,
-            &url.request_target(),
+            &req_target,
             &host_header,
             &headers,
             req.body.as_deref(),

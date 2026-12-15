@@ -1,17 +1,19 @@
 //! Unified `hostnavik` CLI binary (100% Rust, zero Python/Node runtime).
-//! Subcommands:
-//!   hostnavik fetch <url> [--dump text|markdown|html|json] [--allow-local] [--read-only] [--stealth] [--screenshot out.png] [--pdf out.pdf]
-//!   hostnavik scrape <url...> [--concurrency N] [--allow-local] [--stealth]
-//!   hostnavik serve [--port 9222] [--allow-local] [--read-only] [--stealth]
-//!   hostnavik mcp [--allow-local] [--read-only]
+//! Subcommands (Full Obscura + HostNavik parity):
+//!   hostnavik --version
+//!   hostnavik [--proxy http://...|socks5://...] fetch <url> [--dump text|markdown|html|links|assets|original|json] [--eval "<js>"] [--allow-local] [--read-only] [--stealth] [--screenshot out.png] [--pdf out.pdf]
+//!   hostnavik [--proxy ...] scrape <url...> [--eval "<js>"] [--concurrency N] [--allow-local] [--stealth]
+//!   hostnavik [--proxy ...] serve [--host 127.0.0.1] [--port 9222] [--allow-local] [--read-only] [--stealth]
+//!   hostnavik mcp [--http] [--host 127.0.0.1] [--port 3000] [--allow-local] [--read-only]
 //!   hostnavik bench [--pages N] [--concurrency N]
 
 use std::collections::HashMap;
 use std::env;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hostnavik_cdp::{run_mcp_stdio, CdpServer};
+use hostnavik_cdp::{run_mcp_http, run_mcp_stdio, CdpServer};
 use hostnavik_core::policy_lane::{ExecutionLane, LanePolicy};
 use hostnavik_core::Policy;
 use hostnavik_dom::parse_html;
@@ -20,9 +22,18 @@ use hostnavik_worker::{SupervisorConfig, WorkerPool, WorkerRequest};
 use serde_json::json;
 use tokio::net::TcpListener;
 
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].clone())
+}
+
 fn parse_common_flags(args: &[String]) -> SupervisorConfig {
     let mut cfg = SupervisorConfig::default();
-    if args.iter().any(|a| a == "--allow-local" || a == "--allow-private-network") {
+    if args
+        .iter()
+        .any(|a| a == "--allow-local" || a == "--allow-private-network")
+    {
         cfg.net_policy = Policy {
             allow_loopback: true,
             allowed_ports: (1..=65535).collect(),
@@ -39,41 +50,114 @@ fn parse_common_flags(args: &[String]) -> SupervisorConfig {
     if args.iter().any(|a| a == "--allow-no-landlock-fallback") {
         cfg.require_landlock = false;
     }
+    if let Some(proxy) = flag_value(args, "--proxy") {
+        cfg.proxy_url = Some(proxy);
+    }
+    if let Ok(ms_str) = env::var("HOSTNAVIK_SCRIPT_DEADLINE_MS") {
+        if let Ok(ms) = ms_str.parse::<u64>() {
+            cfg.hard_deadline = Duration::from_millis(ms.max(100));
+        }
+    }
+    if let Some(v8f) = flag_value(args, "--v8-flags") {
+        if let Some(pos) = v8f.find("--max-old-space-size=") {
+            let num: String = v8f[pos + "--max-old-space-size=".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(mb) = num.parse::<usize>() {
+                cfg.heap_limit_mb = mb.clamp(16, 4096);
+            }
+        }
+    }
     cfg
-}
-
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: hostnavik <fetch|scrape|serve|mcp|bench> [options]");
+        eprintln!("Usage: hostnavik [--proxy URL] <fetch|scrape|serve|mcp|bench|--version> [options]");
         std::process::exit(2);
     }
 
-    let sub = args[1].as_str();
-    let rest = &args[2..];
-    let cfg = parse_common_flags(rest);
+    // Support global flags like `hostnavik --proxy ... fetch ...`
+    let sub_idx = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, a)| {
+            matches!(
+                a.as_str(),
+                "fetch" | "scrape" | "serve" | "mcp" | "bench" | "--version" | "version"
+            )
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(1);
+
+    let sub = args[sub_idx].as_str();
+    let all_flags = &args[1..];
+    let rest = &args[sub_idx + 1..];
+    let cfg = parse_common_flags(all_flags);
 
     match sub {
         "--version" | "version" => {
-            println!("HostNavik/0.5.0");
+            println!("HostNavik/0.6.0");
         }
         "fetch" => {
-            let Some(url) = rest.iter().find(|a| !a.starts_with("--")) else {
+            let Some(url) = rest
+                .iter()
+                .find(|a| a.starts_with("http://") || a.starts_with("https://"))
+                .or_else(|| rest.iter().find(|a| !a.starts_with("--")))
+            else {
                 eprintln!("fetch requires a URL");
                 std::process::exit(2);
             };
             let dump = flag_value(rest, "--dump").unwrap_or_else(|| "markdown".into());
+            let eval_expr = flag_value(rest, "--eval");
+
+            if dump == "original" {
+                let client = hostnavik_core::fetch::FetchClient::new(
+                    hostnavik_core::fetch::ClientConfig {
+                        policy: cfg.net_policy.clone(),
+                        proxy_url: cfg.proxy_url.clone(),
+                        ..Default::default()
+                    },
+                )
+                .expect("FetchClient init");
+                match client.fetch(url, hostnavik_core::fetch::Request::get()) {
+                    Ok(resp) => {
+                        let _ = std::io::stdout().write_all(&resp.body);
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("fetch original error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+
             let srv = CdpServer::new(cfg);
             if let Err(e) = srv.navigate_url(url) {
                 eprintln!("fetch error: {e}");
                 std::process::exit(1);
             }
+            if let Some(expr) = eval_expr {
+                let r = srv.dispatch_command(&json!({
+                    "id": 1,
+                    "method": "Runtime.evaluate",
+                    "params": { "expression": expr, "returnByValue": true }
+                }));
+                if let Some(val) = r.pointer("/result/result/value") {
+                    if let Some(s) = val.as_str() {
+                        println!("{s}");
+                    } else {
+                        println!("{val}");
+                    }
+                } else {
+                    println!("{r}");
+                }
+                return;
+            }
+
             let st = srv.state.lock().unwrap().clone();
             if let Some(png_path) = flag_value(rest, "--screenshot") {
                 let doc = parse_html(&st.html);
@@ -96,10 +180,25 @@ fn main() {
             match dump.as_str() {
                 "text" => println!("{}", st.body_text),
                 "html" => println!("{}", st.html),
+                "links" => {
+                    let doc = parse_html(&st.html);
+                    for link in doc.links() {
+                        println!("{link}");
+                    }
+                }
                 "assets" => {
                     let doc = parse_html(&st.html);
-                    for (tag, attr, kind) in [("script", "src", "script"), ("link", "href", "stylesheet"), ("img", "src", "image"), ("iframe", "src", "iframe")] {
-                        for id in doc.all().into_iter().filter(|&id| doc.tag(id).map(|t| t.eq_ignore_ascii_case(tag)).unwrap_or(false)) {
+                    for (tag, attr, kind) in [
+                        ("script", "src", "script"),
+                        ("link", "href", "stylesheet"),
+                        ("img", "src", "image"),
+                        ("iframe", "src", "iframe"),
+                    ] {
+                        for id in doc.all().into_iter().filter(|&id| {
+                            doc.tag(id)
+                                .map(|t| t.eq_ignore_ascii_case(tag))
+                                .unwrap_or(false)
+                        }) {
                             if let Some(u) = doc.attr(id, attr) {
                                 println!("{}", json!({ "kind": kind, "url": u }));
                             }
@@ -122,6 +221,7 @@ fn main() {
             let concurrency = flag_value(rest, "--concurrency")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(4);
+            let eval_expr = flag_value(rest, "--eval");
             let urls: Vec<String> = rest
                 .iter()
                 .filter(|a| a.starts_with("http://") || a.starts_with("https://"))
@@ -132,7 +232,14 @@ fn main() {
                 std::process::exit(2);
             }
             let pool = WorkerPool::new(cfg.clone(), concurrency);
-            let client = hostnavik_core::fetch::FetchClient::new(hostnavik_core::fetch::ClientConfig { policy: cfg.net_policy.clone(), ..Default::default() }).expect("FetchClient init");
+            let client = hostnavik_core::fetch::FetchClient::new(
+                hostnavik_core::fetch::ClientConfig {
+                    policy: cfg.net_policy.clone(),
+                    proxy_url: cfg.proxy_url.clone(),
+                    ..Default::default()
+                },
+            )
+            .expect("FetchClient init");
             let mut reqs = Vec::new();
             for u in &urls {
                 let html = client
@@ -147,7 +254,7 @@ fn main() {
                     session_storage: HashMap::new(),
                     external_scripts: HashMap::new(),
                     iframes: vec![],
-                    eval_scripts: vec![],
+                    eval_scripts: eval_expr.clone().into_iter().collect(),
                     heap_limit_mb: cfg.heap_limit_mb,
                     timeout_ms: cfg.hard_deadline.as_millis() as u64,
                     strict_sandbox: cfg.strict_sandbox,
@@ -159,40 +266,75 @@ fn main() {
                     data_limit_mb: cfg.data_limit_mb,
                     nofile_limit: cfg.nofile_limit,
                     cpu_limit_secs: cfg.cpu_limit_secs,
-            persistent: false,
+                    persistent: false,
                 });
             }
             let started = Instant::now();
             let results = pool.run_batch(reqs);
-            let ok = results.iter().filter(|r| r.is_ok()).count();
+            let mut ok = 0usize;
+            let mut items = Vec::new();
+            for (u, r) in urls.iter().zip(results.into_iter()) {
+                match r {
+                    Ok(out) => {
+                        ok += 1;
+                        items.push(json!({
+                            "url": u,
+                            "title": out.title,
+                            "eval": out.eval_results.first().cloned(),
+                            "elapsed_ms": out.elapsed_ms,
+                        }));
+                    }
+                    Err(e) => {
+                        items.push(json!({ "url": u, "error": e }));
+                    }
+                }
+            }
             println!(
                 "{}",
                 json!({
                     "total": urls.len(),
                     "ok": ok,
                     "elapsed_ms": started.elapsed().as_millis(),
+                    "results": items,
                 })
             );
         }
         "serve" => {
+            let host = flag_value(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
             let port = flag_value(rest, "--port")
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(9222);
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(async move {
-                let listener = TcpListener::bind(("127.0.0.1", port))
+                let listener = TcpListener::bind((host.as_str(), port))
                     .await
                     .expect("bind CDP port");
-                eprintln!("HostNavik CDP server listening on http://127.0.0.1:{port}");
+                eprintln!("HostNavik CDP server listening on http://{host}:{port}");
                 let srv = Arc::new(CdpServer::new(cfg));
                 let _ = srv.serve(listener).await;
             });
         }
         "mcp" => {
-            let srv = CdpServer::new(cfg);
-            if let Err(e) = run_mcp_stdio(&srv) {
-                eprintln!("mcp error: {e}");
-                std::process::exit(1);
+            if rest.iter().any(|a| a == "--http") {
+                let host = flag_value(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
+                let port = flag_value(rest, "--port")
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(3000);
+                let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+                rt.block_on(async move {
+                    let listener = TcpListener::bind((host.as_str(), port))
+                        .await
+                        .expect("bind MCP HTTP port");
+                    eprintln!("HostNavik MCP HTTP server listening on http://{host}:{port}/mcp");
+                    let srv = Arc::new(CdpServer::new(cfg));
+                    let _ = run_mcp_http(srv, listener).await;
+                });
+            } else {
+                let srv = CdpServer::new(cfg);
+                if let Err(e) = run_mcp_stdio(&srv) {
+                    eprintln!("mcp error: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         "bench" => {
@@ -270,13 +412,14 @@ fn run_bench(mut cfg: SupervisorConfig, pages: usize, concurrency: usize) {
     println!(
         "{}",
         json!({
+            "version": "HostNavik/0.6.0",
             "pages": pages,
-            "concurrency": concurrency,
             "ok": ok,
-            "wall_ms": elapsed_ms,
-            "per_worker_p50_rss_mb": (p50_rss_mb * 100.0).round() / 100.0,
-            "per_worker_max_rss_mb": (max_rss_mb * 100.0).round() / 100.0,
+            "concurrency": concurrency,
+            "elapsed_ms": elapsed_ms,
             "p95_worker_ms": p95_lat_ms,
+            "p50_rss_mb": (p50_rss_mb * 10.0).round() / 10.0,
+            "max_rss_mb": (max_rss_mb * 10.0).round() / 10.0,
         })
     );
 }
