@@ -98,7 +98,7 @@ impl Default for CdpSessionState {
             markdown: String::new(),
             viewport_w: 1280,
             viewport_h: 720,
-            user_agent: "HostNavik/0.9.0".into(),
+            user_agent: "HostNavik/1.0.0".into(),
             extra_headers: HashMap::new(),
             cookies: Vec::new(),
             local_storage: HashMap::new(),
@@ -372,7 +372,7 @@ impl CdpServer {
             .filter(|c| c.config.proxy_url.is_some())
             .count();
         json!({
-            "version": "0.9.0",
+            "version": "1.0.0",
             "worker_pid": self.worker_pid(),
             "worker_rss_kb": self.worker_rss_kb(),
             "worker_eval_count": self.worker_eval_count(),
@@ -450,7 +450,7 @@ impl CdpServer {
         match method {
             "Browser.getVersion" => Ok(json!({
                 "protocolVersion": "1.3",
-                "product": "HostNavik/0.9.0",
+                "product": "HostNavik/1.0.0",
                 "revision": "rust-first",
                 "userAgent": self.state.lock().unwrap().user_agent,
                 "jsVersion": "V8 158.1.0"
@@ -2188,7 +2188,7 @@ async fn handle_connection(
         let ws_url = format!("ws://{addr}/devtools/browser/hostnavik");
         let body = if req_str.starts_with("GET /json/version") {
             json!({
-                "Browser": "HostNavik/0.9.0",
+                "Browser": "HostNavik/1.0.0",
                 "Protocol-Version": "1.3",
                 "User-Agent": server.state.lock().unwrap().user_agent,
                 "V8-Version": "158.1.0",
@@ -2360,7 +2360,7 @@ fn build_har_json(entries: &[HarEntry]) -> Value {
     json!({
         "log": {
             "version": "1.2",
-            "creator": { "name": "HostNavik", "version": "0.9.0" },
+            "creator": { "name": "HostNavik", "version": "1.0.0" },
             "entries": har_entries
         }
     })

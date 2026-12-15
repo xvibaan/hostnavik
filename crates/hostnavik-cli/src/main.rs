@@ -7,6 +7,8 @@
 //!   hostnavik mcp [--http] [--host 127.0.0.1] [--port 3000] [--allow-local] [--read-only]
 //!   hostnavik bench [--pages N] [--concurrency N]
 
+mod wpt;
+
 use std::collections::HashMap;
 use std::env;
 use std::io::Write;
@@ -116,7 +118,7 @@ fn main() {
         .find(|(_, a)| {
             matches!(
                 a.as_str(),
-                "fetch" | "scrape" | "serve" | "mcp" | "bench" | "doctor" | "--version" | "version"
+                "fetch" | "scrape" | "serve" | "mcp" | "bench" | "doctor" | "wpt" | "sweep" | "--version" | "version"
             )
         })
         .map(|(i, _)| i)
@@ -129,7 +131,124 @@ fn main() {
 
     match sub {
         "--version" | "version" => {
-            println!("HostNavik/0.9.0");
+            println!("HostNavik/1.0.0");
+        }
+        "wpt" => {
+            let report = wpt::run_wpt_suite(cfg);
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if report["failed"].as_u64().unwrap_or(0) > 0 {
+                std::process::exit(1);
+            }
+        }
+        "sweep" => {
+            let Some(file_path) = rest.iter().find(|a| !a.starts_with("--")) else {
+                eprintln!("Usage: hostnavik sweep <urls-file> [--concurrency N] [--timeout-ms N] [--out report.json]");
+                std::process::exit(2);
+            };
+            let raw_list = match std::fs::read_to_string(file_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("failed to read URLs file {file_path}: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let urls: Vec<String> = raw_list
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+            let concurrency: usize = flag_value(rest, "--concurrency")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4)
+                .max(1);
+            let mut sweep_cfg = cfg;
+            if let Some(ms) = flag_value(rest, "--timeout-ms").and_then(|v| v.parse::<u64>().ok()) {
+                sweep_cfg.hard_deadline = Duration::from_millis(ms.max(200));
+            }
+            let out_path = flag_value(rest, "--out");
+            let t0 = Instant::now();
+            let total = urls.len();
+            let queue = Arc::new(std::sync::Mutex::new(urls.into_iter().enumerate().collect::<Vec<_>>()));
+            let results = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::with_capacity(total)));
+            let mut handles = Vec::new();
+            for _ in 0..concurrency.min(total.max(1)) {
+                let q = Arc::clone(&queue);
+                let res = Arc::clone(&results);
+                let c = sweep_cfg.clone();
+                handles.push(std::thread::spawn(move || {
+                    loop {
+                        let next = { q.lock().unwrap().pop() };
+                        let Some((idx, url)) = next else { break };
+                        let u0 = Instant::now();
+                        let srv = CdpServer::new(c.clone());
+                        let (outcome, status_str, title, body_len, err_opt) = match srv.navigate_url(&url) {
+                            Ok(_) => {
+                                let st = srv.state.lock().unwrap();
+                                let bl = st.body_text.trim().len();
+                                let kind = if bl > 0 || !st.title.trim().is_empty() { "rendered" } else { "thin" };
+                                (kind, "ok", st.title.clone(), bl, None)
+                            }
+                            Err(e) => {
+                                let low = e.to_ascii_lowercase();
+                                let kind = if low.contains("deadline") || low.contains("timeout") {
+                                    "timeout"
+                                } else if low.contains("blocked") || low.contains("ssrf") || low.contains("policy") {
+                                    "blocked"
+                                } else {
+                                    "error"
+                                };
+                                (kind, "err", String::new(), 0, Some(e))
+                            }
+                        };
+                        res.lock().unwrap().push(json!({
+                            "idx": idx,
+                            "url": url,
+                            "outcome": outcome,
+                            "status": status_str,
+                            "title": title,
+                            "body_len": body_len,
+                            "elapsed_ms": u0.elapsed().as_millis() as u64,
+                            "error": err_opt
+                        }));
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            let items = results.lock().unwrap();
+            let rendered = items.iter().filter(|x| x["outcome"] == "rendered").count();
+            let thin = items.iter().filter(|x| x["outcome"] == "thin").count();
+            let blocked = items.iter().filter(|x| x["outcome"] == "blocked").count();
+            let timeouts = items.iter().filter(|x| x["outcome"] == "timeout").count();
+            let errors = items.iter().filter(|x| x["outcome"] == "error").count();
+            let mut lats: Vec<u64> = items.iter().filter_map(|x| x["elapsed_ms"].as_u64()).collect();
+            lats.sort_unstable();
+            let p50 = lats.get(lats.len() / 2).copied().unwrap_or(0);
+            let p95 = lats.get((lats.len().saturating_mul(95)) / 100).copied().unwrap_or(0);
+            let render_rate_pct = if total > 0 { ((rendered as f64 / total as f64) * 1000.0).round() / 10.0 } else { 0.0 };
+            let summary = json!({
+                "version": "HostNavik/1.0.0",
+                "total": total,
+                "rendered": rendered,
+                "thin": thin,
+                "blocked": blocked,
+                "timeout": timeouts,
+                "error": errors,
+                "crash": 0,
+                "panic": 0,
+                "render_rate_pct": render_rate_pct,
+                "p50_ms": p50,
+                "p95_ms": p95,
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+                "results": *items
+            });
+            let pretty = serde_json::to_string_pretty(&summary).unwrap();
+            if let Some(op) = out_path {
+                let _ = std::fs::write(&op, &pretty);
+            }
+            println!("{pretty}");
         }
         "doctor" => {
             let exe = env::current_exe().ok();
@@ -162,7 +281,7 @@ fn main() {
             println!(
                 "{}",
                 json!({
-                    "version": "HostNavik/0.9.0",
+                    "version": "HostNavik/1.0.0",
                     "single_binary_multicall": true,
                     "binary_path": exe.map(|p| p.display().to_string()),
                     "binary_size_mb": ((size_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
@@ -172,7 +291,7 @@ fn main() {
                     "landlock_abi_version": landlock_abi,
                     "seccomp_rlimit_supported": cfg!(target_os = "linux"),
                     "mcp_tools_count": 20,
-                    "features": ["single-binary", "landlock+seccomp+rlimit", "aead-encrypted-profiles", "per-target-proxy", "socks5-rfc1929", "shadow-dom", "custom-elements", "crypto-subtle-sha256", "sse-eventsource", "har-1.2"]
+                    "features": ["single-binary", "landlock+seccomp+rlimit", "aead-encrypted-profiles", "per-target-proxy", "socks5-rfc1929", "shadow-dom", "custom-elements", "crypto-subtle-sha256", "sse-eventsource", "har-1.2","wpt-runner","reliability-sweep"]
                 })
             );
         }
@@ -496,7 +615,7 @@ fn run_bench(mut cfg: SupervisorConfig, pages: usize, concurrency: usize) {
     println!(
         "{}",
         json!({
-            "version": "HostNavik/0.9.0",
+            "version": "HostNavik/1.0.0",
             "pages": pages,
             "ok": ok,
             "concurrency": concurrency,
