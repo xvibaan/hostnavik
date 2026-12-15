@@ -1,7 +1,8 @@
 # HostNavik — Rust-First, OS-Sandboxed Headless Browser
 
-HostNavik is an experimental headless browser built mainly in Rust. It is
-developed by ViBAAN as part of the HOST AI project.
+**A lightweight, low-memory headless browser and AI-agent browser in Rust — no Chromium, no Electron.**
+
+HostNavik is an experimental open-source headless browser built mainly in Rust for web automation, scraping, and AI agents. It is developed by ViBAAN as part of the HOST AI project, with OS sandboxing and privacy-first design.
 
 ## Status
 
@@ -64,3 +65,15 @@ cargo test --workspace
 
 See the `LICENSE` file in this repository. Third-party components keep
 their own licences and provenance notices.
+
+
+## More open-source projects by ViBAAN
+
+- [HostCode](https://github.com/xvibaan/hostcode) — native Rust code editor, no Electron, zero telemetry
+- [apikhoj](https://github.com/xvibaan/apikhoj) — offline Rust CLI to search public APIs
+- [sansgloss](https://github.com/xvibaan/sansgloss) — Rust scanner for AI-generated-looking UI
+- [kerfwell](https://github.com/xvibaan/kerfwell) — design-polish skill + Rust UI checker
+- [RozgarAI](https://github.com/xvibaan/rozgarai) — self-earning agent experiment, paper mode only
+- [HOST AI Hinglish Model](https://github.com/xvibaan/host-ai-hinglish-model) — small offline Hinglish LLM experiment
+
+Built in the open as part of HOST AI. Honest status over hype: if a project is staging, paper-mode, or not production-ready, its README says so.
