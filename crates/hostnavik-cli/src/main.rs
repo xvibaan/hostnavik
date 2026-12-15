@@ -53,6 +53,21 @@ fn parse_common_flags(args: &[String]) -> SupervisorConfig {
     if let Some(proxy) = flag_value(args, "--proxy") {
         cfg.proxy_url = Some(proxy);
     }
+    if let Some(dir) = flag_value(args, "--user-data-dir") {
+        cfg.user_data_dir = Some(std::path::PathBuf::from(dir));
+    }
+    if let Some(rss) = flag_value(args, "--worker-max-rss") {
+        if let Ok(mb) = rss.parse::<u64>() {
+            cfg.worker_max_rss_mb = Some(mb);
+        }
+    }
+    if let Some(max_conn) = flag_value(args, "--worker-max-connections")
+        .or_else(|| flag_value(args, "--worker-max-evals"))
+    {
+        if let Ok(n) = max_conn.parse::<u64>() {
+            cfg.worker_max_evals = Some(n);
+        }
+    }
     if let Ok(ms_str) = env::var("HOSTNAVIK_SCRIPT_DEADLINE_MS") {
         if let Ok(ms) = ms_str.parse::<u64>() {
             cfg.hard_deadline = Duration::from_millis(ms.max(100));
@@ -74,6 +89,10 @@ fn parse_common_flags(args: &[String]) -> SupervisorConfig {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--internal-worker") {
+        hostnavik_worker::run_worker_stdio();
+        return;
+    }
     if args.len() < 2 {
         eprintln!("Usage: hostnavik [--proxy URL] <fetch|scrape|serve|mcp|bench|--version> [options]");
         std::process::exit(2);
@@ -100,7 +119,7 @@ fn main() {
 
     match sub {
         "--version" | "version" => {
-            println!("HostNavik/0.6.0");
+            println!("HostNavik/0.7.0");
         }
         "fetch" => {
             let Some(url) = rest
@@ -412,7 +431,7 @@ fn run_bench(mut cfg: SupervisorConfig, pages: usize, concurrency: usize) {
     println!(
         "{}",
         json!({
-            "version": "HostNavik/0.6.0",
+            "version": "HostNavik/0.7.0",
             "pages": pages,
             "ok": ok,
             "concurrency": concurrency,

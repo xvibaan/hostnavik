@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CookieEntry {
     pub name: String,
     pub value: String,
@@ -84,7 +84,7 @@ impl Default for CdpSessionState {
             markdown: String::new(),
             viewport_w: 1280,
             viewport_h: 720,
-            user_agent: "HostNavik/0.6.0".into(),
+            user_agent: "HostNavik/0.7.0".into(),
             extra_headers: HashMap::new(),
             cookies: Vec::new(),
             local_storage: HashMap::new(),
@@ -121,23 +121,76 @@ impl Default for CdpSessionState {
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedProfile {
+    cookies: Vec<CookieEntry>,
+    origin_storage: HashMap<String, HashMap<String, String>>,
+}
+
 pub struct CdpServer {
     pub config: SupervisorConfig,
     pub state: Arc<Mutex<CdpSessionState>>,
     pub worker: Arc<Mutex<Option<PersistentWorker>>>,
     pub extra_targets: Arc<Mutex<HashMap<String, Arc<CdpServer>>>>,
     pub next_target_seq: Arc<Mutex<u64>>,
+    pub recycled_workers: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CdpServer {
     pub fn new(config: SupervisorConfig) -> Self {
+        let mut init_state = CdpSessionState::default();
+        if let Some(ref dir) = config.user_data_dir {
+            let path = dir.join("storage.json");
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(prof) = serde_json::from_str::<PersistedProfile>(&raw) {
+                    init_state.cookies = prof.cookies;
+                    init_state.origin_storage = prof.origin_storage;
+                }
+            }
+        }
         Self {
             config,
-            state: Arc::new(Mutex::new(CdpSessionState::default())),
+            state: Arc::new(Mutex::new(init_state)),
             worker: Arc::new(Mutex::new(None)),
             extra_targets: Arc::new(Mutex::new(HashMap::new())),
             next_target_seq: Arc::new(Mutex::new(2)),
+            recycled_workers: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    pub fn save_profile(&self) {
+        let Some(ref dir) = self.config.user_data_dir else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let prof = {
+            let st = self.state.lock().unwrap();
+            let mut origin_storage = st.origin_storage.clone();
+            if st.url != "about:blank" {
+                let cur_orig = origin_str(&st.url);
+                origin_storage.insert(cur_orig, st.local_storage.clone());
+            }
+            PersistedProfile {
+                cookies: st.cookies.clone(),
+                origin_storage,
+            }
+        };
+        if let Ok(json_str) = serde_json::to_string_pretty(&prof) {
+            let tmp = dir.join("storage.json.tmp");
+            let dst = dir.join("storage.json");
+            if std::fs::write(&tmp, json_str).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst);
+            }
+        }
+    }
+
+    pub fn worker_pid(&self) -> Option<u32> {
+        self.worker.lock().unwrap().as_ref().map(|w| w.pid())
+    }
+
+    pub fn recycled_worker_count(&self) -> u64 {
+        self.recycled_workers
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Dispatch a CDP JSON-RPC command and return `(response_json, events_to_emit)`.
@@ -205,7 +258,7 @@ impl CdpServer {
         match method {
             "Browser.getVersion" => Ok(json!({
                 "protocolVersion": "1.3",
-                "product": "HostNavik/0.6.0",
+                "product": "HostNavik/0.7.0",
                 "revision": "rust-first",
                 "userAgent": self.state.lock().unwrap().user_agent,
                 "jsVersion": "V8 158.1.0"
@@ -964,6 +1017,8 @@ impl CdpServer {
                 let mut st = self.state.lock().unwrap();
                 st.cookies.retain(|x| x.name != c.name);
                 st.cookies.push(c);
+                drop(st);
+                self.save_profile();
                 Ok(json!({ "success": true }))
             }
             "Network.setCookies" => {
@@ -977,6 +1032,8 @@ impl CdpServer {
                     st.cookies.retain(|x| x.name != c.name);
                     st.cookies.push(c);
                 }
+                drop(st);
+                self.save_profile();
                 Ok(json!({}))
             }
             "Network.getCookies" => {
@@ -1206,6 +1263,7 @@ impl CdpServer {
                         }
                     }
                 }
+                self.save_profile();
                 Ok(json!({}))
             }
             "Storage.getCookies" => {
@@ -1556,6 +1614,7 @@ impl CdpServer {
             (st.html.clone(), st.viewport_w as f32, st.viewport_h as f32, st.external_css.clone())
         };
         self.sync_layout_and_styles_to_worker(&final_html, vw_sync, vh_sync, &ext_css_sync);
+        self.save_profile();
         Ok(())
     }
 
@@ -1817,6 +1876,17 @@ impl CdpServer {
         }
         let pw = w_guard.as_mut().unwrap();
         let snap = pw.eval(expr)?;
+        let need_recycle = pw.should_recycle().is_some();
+        let sync_ls = need_recycle
+            || (self.config.user_data_dir.is_some() && expr.contains("localStorage"));
+        let synced_ls: Option<HashMap<String, String>> = if sync_ls {
+            let ls_expr = "JSON.stringify(Object.fromEntries(Array.from({length: localStorage.length}, (_, i) => { const k = localStorage.key(i); return [k, localStorage.getItem(k)]; })))";
+            pw.eval(ls_expr)
+                .ok()
+                .and_then(|ls_snap| serde_json::from_str::<HashMap<String, String>>(&ls_snap.value).ok())
+        } else {
+            None
+        };
         {
             let mut st = self.state.lock().unwrap();
             if !snap.html_snapshot.is_empty() {
@@ -1824,6 +1894,22 @@ impl CdpServer {
             }
             st.title = snap.title;
             st.body_text = snap.body_text;
+            if let Some(ls_map) = synced_ls {
+                st.local_storage = ls_map.clone();
+                if st.url != "about:blank" {
+                    let cur_orig = origin_str(&st.url);
+                    st.origin_storage.insert(cur_orig, ls_map);
+                }
+            }
+        }
+        if need_recycle {
+            *w_guard = None;
+            self.recycled_workers
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        drop(w_guard);
+        if sync_ls {
+            self.save_profile();
         }
         Ok(snap.value)
     }
@@ -1877,7 +1963,7 @@ async fn handle_connection(
         let ws_url = format!("ws://{addr}/devtools/browser/hostnavik");
         let body = if req_str.starts_with("GET /json/version") {
             json!({
-                "Browser": "HostNavik/0.6.0",
+                "Browser": "HostNavik/0.7.0",
                 "Protocol-Version": "1.3",
                 "User-Agent": server.state.lock().unwrap().user_agent,
                 "V8-Version": "158.1.0",

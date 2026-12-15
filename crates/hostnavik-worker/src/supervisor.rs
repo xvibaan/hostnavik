@@ -33,6 +33,9 @@ pub struct SupervisorConfig {
     pub cpu_limit_secs: u64,
     pub stealth: bool,
     pub proxy_url: Option<String>,
+    pub user_data_dir: Option<PathBuf>,
+    pub worker_max_rss_mb: Option<u64>,
+    pub worker_max_evals: Option<u64>,
 }
 
 impl Default for SupervisorConfig {
@@ -50,6 +53,9 @@ impl Default for SupervisorConfig {
             cpu_limit_secs: 5,
             stealth: false,
             proxy_url: None,
+            user_data_dir: None,
+            worker_max_rss_mb: None,
+            worker_max_evals: None,
         }
     }
 }
@@ -61,43 +67,61 @@ pub struct WorkerSupervisor {
 
 impl WorkerSupervisor {
     pub fn new(config: SupervisorConfig) -> Self {
-        let client = FetchClient::new(ClientConfig { policy: config.net_policy.clone(), ..Default::default() }).expect("FetchClient init");
+        let client = FetchClient::new(ClientConfig {
+            policy: config.net_policy.clone(),
+            proxy_url: config.proxy_url.clone(),
+            ..Default::default()
+        })
+        .expect("FetchClient init");
         Self {
             config,
             fetch_client: Arc::new(Mutex::new(client)),
         }
     }
 
-    pub fn resolve_worker_bin(&self) -> Result<PathBuf, String> {
+    pub fn resolve_worker_command(&self) -> Result<(PathBuf, Vec<String>), String> {
         if let Some(p) = &self.config.worker_bin {
             if p.is_file() {
-                return Ok(p.clone());
+                return Ok((p.clone(), Vec::new()));
             }
         }
         if let Ok(p) = std::env::var("HOSTNAVIK_WORKER_BIN") {
             let pb = PathBuf::from(p);
             if pb.is_file() {
-                return Ok(pb);
+                return Ok((pb, Vec::new()));
             }
         }
-        // Walk up ancestor directories from current executable (supports release, debug, and Cargo test out/ layouts)
+        // Single multi-call binary mode: if we are already the `hostnavik` CLI binary,
+        // re-exec ourselves with `--internal-worker` (zero duplicate V8 binary needed!).
         if let Ok(exe) = std::env::current_exe() {
+            if exe.file_name().and_then(|n| n.to_str()) == Some("hostnavik") && exe.is_file() {
+                return Ok((exe, vec!["--internal-worker".to_string()]));
+            }
+            // Walk up ancestor directories (supports release, debug, and Cargo test out/ layouts)
             let mut cur = exe.parent();
             for _ in 0..6 {
                 let Some(dir) = cur else { break };
+                let unified = dir.join("hostnavik");
+                if unified.is_file() {
+                    return Ok((unified, vec!["--internal-worker".to_string()]));
+                }
                 let cand = dir.join("hostnavik-worker");
                 if cand.is_file() {
-                    return Ok(cand);
+                    return Ok((cand, Vec::new()));
                 }
                 cur = dir.parent();
             }
         }
-        Err("hostnavik-worker binary not found (build with cargo build --bin hostnavik-worker)".into())
+        Err("hostnavik worker binary not found (build with cargo build --bin hostnavik)".into())
+    }
+
+    pub fn resolve_worker_bin(&self) -> Result<PathBuf, String> {
+        self.resolve_worker_command().map(|(p, _)| p)
     }
 
     /// Execute a `WorkerRequest` inside a fresh OS-sandboxed `hostnavik-worker` process.
     pub fn execute(&self, mut req: WorkerRequest) -> Result<WorkerOutcome, String> {
-        let bin = self.resolve_worker_bin()?;
+        let (bin, args) = self.resolve_worker_command()?;
         req.strict_sandbox = self.config.strict_sandbox;
         req.require_landlock = self.config.require_landlock;
         req.heap_limit_mb = self.config.heap_limit_mb;
@@ -107,7 +131,8 @@ impl WorkerSupervisor {
         req.stealth = self.config.stealth;
 
         let mut cmd = Command::new(&bin);
-        cmd.env_clear()
+        cmd.args(&args)
+            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -429,7 +454,7 @@ pub struct PersistentWorker {
 
 impl PersistentWorker {
     pub fn spawn(sup: &WorkerSupervisor, mut req: WorkerRequest) -> Result<(Self, WorkerOutcome), String> {
-        let bin = sup.resolve_worker_bin()?;
+        let (bin, args) = sup.resolve_worker_command()?;
         req.persistent = true;
         req.strict_sandbox = sup.config.strict_sandbox;
         req.require_landlock = sup.config.require_landlock;
@@ -440,7 +465,8 @@ impl PersistentWorker {
         req.stealth = sup.config.stealth;
 
         let mut cmd = Command::new(&bin);
-        cmd.env_clear()
+        cmd.args(&args)
+            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -523,6 +549,53 @@ impl PersistentWorker {
             },
             outcome,
         ))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn eval_count(&self) -> u64 {
+        self.next_eval_id.saturating_sub(1)
+    }
+
+    /// Current resident memory of this worker process in KiB (Linux `/proc/<pid>/status`).
+    pub fn rss_kb(&self) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid)).ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let num = rest.split_whitespace().next()?;
+                return num.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    /// Returns `Some(reason)` if this worker exceeded `--worker-max-rss` or `--worker-max-connections`/`evals`.
+    pub fn should_recycle(&self) -> Option<String> {
+        if let Some(max_evals) = self.supervisor.config.worker_max_evals {
+            if max_evals > 0 && self.eval_count() >= max_evals {
+                return Some(format!(
+                    "worker eval count {} reached limit {}",
+                    self.eval_count(),
+                    max_evals
+                ));
+            }
+        }
+        if let Some(max_rss_mb) = self.supervisor.config.worker_max_rss_mb {
+            if max_rss_mb > 0 {
+                if let Some(kb) = self.rss_kb() {
+                    if kb >= max_rss_mb.saturating_mul(1024) {
+                        return Some(format!(
+                            "worker RSS {} MiB exceeded limit {} MiB",
+                            kb / 1024,
+                            max_rss_mb
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn eval(&mut self, expression: &str) -> Result<EvalSnapshot, String> {

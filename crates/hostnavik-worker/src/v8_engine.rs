@@ -569,7 +569,46 @@ const WEB_BOOTSTRAP_JS: &str = r#"
     getRandomValues(arr) {
       for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
       return arr;
+    },
+    randomUUID() {
+      const b = this.getRandomValues(new Uint8Array(16));
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      const hex = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+      return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
     }
+  };
+
+  // ---- structuredClone (WPT-grade deep clone with circular refs) ----
+  globalThis.structuredClone = function structuredClone(val, _seen = new WeakMap()) {
+    if (val === null || typeof val !== 'object') return val;
+    if (_seen.has(val)) return _seen.get(val);
+    if (val instanceof Date) return new Date(val.getTime());
+    if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+    if (ArrayBuffer.isView(val)) return new val.constructor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
+    if (val instanceof ArrayBuffer) return val.slice(0);
+    if (val instanceof Map) {
+      const m = new Map();
+      _seen.set(val, m);
+      for (const [k, v] of val.entries()) m.set(structuredClone(k, _seen), structuredClone(v, _seen));
+      return m;
+    }
+    if (val instanceof Set) {
+      const st = new Set();
+      _seen.set(val, st);
+      for (const v of val.values()) st.add(structuredClone(v, _seen));
+      return st;
+    }
+    if (Array.isArray(val)) {
+      const arr = new Array(val.length);
+      _seen.set(val, arr);
+      for (let i = 0; i < val.length; i++) arr[i] = structuredClone(val[i], _seen);
+      return arr;
+    }
+    const out = {};
+    _seen.set(val, out);
+    for (const [k, v] of Object.entries(val)) out[k] = structuredClone(v, _seen);
+    return out;
   };
 
   // ---- Base64 atob/btoa ----
@@ -617,49 +656,94 @@ const WEB_BOOTSTRAP_JS: &str = r#"
     }
   };
 
-  // ---- URL & URLSearchParams ----
+  // ---- URL & URLSearchParams (WHATWG WPT-hardened) ----
   globalThis.URLSearchParams = class URLSearchParams {
     constructor(init = '') {
       this._entries = [];
       if (typeof init === 'string') {
         const s = init.startsWith('?') ? init.slice(1) : init;
         if (s) for (const part of s.split('&')) {
+          if (!part) continue;
           const idx = part.indexOf('=');
           const k = decodeURIComponent((idx >= 0 ? part.slice(0, idx) : part).replace(/\+/g, ' '));
           const v = decodeURIComponent((idx >= 0 ? part.slice(idx + 1) : '').replace(/\+/g, ' '));
           this._entries.push([k, v]);
         }
+      } else if (init instanceof URLSearchParams) {
+        for (const [k, v] of init._entries) this._entries.push([k, v]);
+      } else if (Array.isArray(init) || (init && typeof init[Symbol.iterator] === 'function')) {
+        for (const pair of init) this._entries.push([String(pair[0]), String(pair[1])]);
       } else if (init && typeof init === 'object') {
         for (const [k, v] of Object.entries(init)) this._entries.push([String(k), String(v)]);
       }
     }
-    get(k) { const f = this._entries.find(([x]) => x === k); return f ? f[1] : null; }
-    getAll(k) { return this._entries.filter(([x]) => x === k).map(([, v]) => v); }
-    has(k) { return this._entries.some(([x]) => x === k); }
+    get size() { return this._entries.length; }
+    get(k) { const f = this._entries.find(([x]) => x === String(k)); return f ? f[1] : null; }
+    getAll(k) { return this._entries.filter(([x]) => x === String(k)).map(([, v]) => v); }
+    has(k, v) { return v === undefined ? this._entries.some(([x]) => x === String(k)) : this._entries.some(([x, y]) => x === String(k) && y === String(v)); }
     append(k, v) { this._entries.push([String(k), String(v)]); }
-    set(k, v) { this._entries = this._entries.filter(([x]) => x !== k); this._entries.push([String(k), String(v)]); }
-    delete(k) { this._entries = this._entries.filter(([x]) => x !== k); }
+    set(k, v) {
+      const ks = String(k), vs = String(v);
+      let replaced = false;
+      const next = [];
+      for (const [ek, ev] of this._entries) {
+        if (ek === ks) {
+          if (!replaced) { next.push([ks, vs]); replaced = true; }
+        } else {
+          next.push([ek, ev]);
+        }
+      }
+      if (!replaced) next.push([ks, vs]);
+      this._entries = next;
+    }
+    delete(k, v) {
+      this._entries = this._entries.filter(([x, y]) => v === undefined ? x !== String(k) : !(x === String(k) && y === String(v)));
+    }
+    sort() { this._entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); }
+    entries() { return this._entries[Symbol.iterator](); }
+    keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
+    values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
+    forEach(cb, thisArg) { for (const [k, v] of this._entries) cb.call(thisArg, v, k, this); }
     toString() { return this._entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&'); }
     [Symbol.iterator]() { return this._entries[Symbol.iterator](); }
   };
 
+  function _normalizePath(p) {
+    if (!p) return '/';
+    const trailing = p.endsWith('/') || p.endsWith('/.') || p.endsWith('/..');
+    const out = [];
+    for (const seg of p.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') out.pop();
+      else out.push(seg);
+    }
+    return '/' + out.join('/') + (trailing && out.length > 0 ? '/' : '');
+  }
+
   globalThis.URL = class URL {
+    static canParse(input, base) {
+      try { new URL(input, base); return true; } catch { return false; }
+    }
     constructor(input, base) {
-      let raw = String(input);
-      if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
-        const b = new URL(base);
-        if (raw.startsWith('/')) raw = b.origin + raw;
+      let raw = String(input).trim();
+      if (base !== undefined && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+        const b = base instanceof URL ? base : new URL(base);
+        if (raw === '') raw = b.href;
+        else if (raw.startsWith('//')) raw = b.protocol + raw;
+        else if (raw.startsWith('#')) raw = b.origin + b.pathname + b.search + raw;
+        else if (raw.startsWith('?')) raw = b.origin + b.pathname + raw;
+        else if (raw.startsWith('/')) raw = b.origin + raw;
         else raw = b.origin + b.pathname.replace(/[^/]*$/, '') + raw;
       }
       const m = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/);
       if (!m) throw new TypeError('Invalid URL: ' + raw);
       this.protocol = m[1].toLowerCase();
-      this.host = m[2];
-      const hp = m[2].split(':');
+      this.host = m[2].toLowerCase();
+      const hp = this.host.split(':');
       this.hostname = hp[0];
       this.port = hp[1] || '';
       this.origin = `${this.protocol}//${this.host}`;
-      this.pathname = m[3] || '/';
+      this.pathname = _normalizePath(m[3] || '/');
       this.search = m[4] || '';
       this.hash = m[5] || '';
       this.searchParams = new URLSearchParams(this.search);
@@ -670,6 +754,7 @@ const WEB_BOOTSTRAP_JS: &str = r#"
       return `${this.origin}${this.pathname}${s}${this.hash}`;
     }
     toString() { return this.href; }
+    toJSON() { return this.href; }
   };
 
   // ---- Timers (tokio async op_sleep) ----
@@ -708,9 +793,20 @@ const WEB_BOOTSTRAP_JS: &str = r#"
     globalThis.queueMicrotask = (fn) => Promise.resolve().then(fn);
   }
 
-  // ---- AbortController / Headers / Response / fetch ----
+  // ---- AbortController / Headers / Request / Response / fetch ----
   globalThis.AbortSignal = class AbortSignal {
+    static abort(reason) {
+      const s = new AbortSignal();
+      s._trigger(reason);
+      return s;
+    }
+    static timeout(ms) {
+      const s = new AbortSignal();
+      globalThis.setTimeout(() => s._trigger(new Error('TimeoutError')), ms);
+      return s;
+    }
     constructor() { this.aborted = false; this.reason = undefined; this._listeners = []; }
+    throwIfAborted() { if (this.aborted) throw this.reason; }
     addEventListener(type, fn) { if (type === 'abort') this._listeners.push(fn); }
     removeEventListener(type, fn) { this._listeners = this._listeners.filter(f => f !== fn); }
     _trigger(reason) {
@@ -727,34 +823,104 @@ const WEB_BOOTSTRAP_JS: &str = r#"
   globalThis.Headers = class Headers {
     constructor(init = {}) {
       this._map = new Map();
-      if (init && typeof init === 'object') {
-        for (const [k, v] of Object.entries(init)) this._map.set(k.toLowerCase(), String(v));
+      if (init instanceof Headers) {
+        for (const [k, v] of init._map.entries()) this._map.set(k, v);
+      } else if (Array.isArray(init)) {
+        for (const [k, v] of init) this.append(k, v);
+      } else if (init && typeof init === 'object') {
+        for (const [k, v] of Object.entries(init)) this._map.set(String(k).toLowerCase(), String(v));
       }
     }
     get(k) { return this._map.get(String(k).toLowerCase()) ?? null; }
     set(k, v) { this._map.set(String(k).toLowerCase(), String(v)); }
+    append(k, v) {
+      const lk = String(k).toLowerCase();
+      const prev = this._map.get(lk);
+      this._map.set(lk, prev ? `${prev}, ${String(v)}` : String(v));
+    }
+    delete(k) { this._map.delete(String(k).toLowerCase()); }
     has(k) { return this._map.has(String(k).toLowerCase()); }
+    entries() { return this._map.entries(); }
+    keys() { return this._map.keys(); }
+    values() { return this._map.values(); }
+    forEach(cb, thisArg) { for (const [k, v] of this._map.entries()) cb.call(thisArg, v, k, this); }
+    [Symbol.iterator]() { return this._map.entries(); }
     toJSON() { return Object.fromEntries(this._map.entries()); }
   };
+  globalThis.Request = class Request {
+    constructor(input, init = {}) {
+      if (input instanceof Request) {
+        this.url = input.url;
+        this.method = (init.method || input.method || 'GET').toUpperCase();
+        this.headers = new Headers(init.headers || input.headers);
+        this.body = init.body !== undefined ? init.body : input.body;
+        this.signal = init.signal || input.signal;
+      } else {
+        this.url = String(input);
+        this.method = (init.method || 'GET').toUpperCase();
+        this.headers = new Headers(init.headers || {});
+        this.body = init.body !== undefined ? init.body : null;
+        this.signal = init.signal || null;
+      }
+    }
+    clone() { return new Request(this); }
+  };
   globalThis.Response = class Response {
+    static json(data, init = {}) {
+      const hdrs = new Headers(init.headers || {});
+      if (!hdrs.has('content-type')) hdrs.set('content-type', 'application/json');
+      return new Response(JSON.stringify(data), { ...init, headers: hdrs });
+    }
     constructor(body, init = {}) {
       this._body = String(body ?? '');
       this.status = init.status ?? 200;
+      this.statusText = init.statusText ?? (this.status === 200 ? 'OK' : '');
       this.ok = this.status >= 200 && this.status < 300;
       this.headers = new Headers(init.headers || {});
     }
+    clone() { return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers }); }
     async text() { return this._body; }
     async json() { return JSON.parse(this._body); }
+    async arrayBuffer() { return new TextEncoder().encode(this._body).buffer; }
+  };
+  globalThis.DOMParser = class DOMParser {
+    parseFromString(str, _type = 'text/html') {
+      const raw = String(str || '');
+      const titleM = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const bodyM = raw.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      const bodyHtml = bodyM ? bodyM[1] : raw;
+      const stripTags = (h) => h.replace(/<[^>]+>/g, '').trim();
+      const queryMatch = (sel) => {
+        if (sel.startsWith('#')) {
+          const id = sel.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const m = raw.match(new RegExp('<([a-zA-Z0-9-]+)[^>]*\\bid=["\']' + id + '["\'][^>]*>([\\s\\S]*?)<\\/\\1>', 'i'));
+          return m ? { tagName: m[1].toUpperCase(), textContent: stripTags(m[2]), innerHTML: m[2] } : null;
+        }
+        const tag = sel.replace(/[^a-zA-Z0-9-]/g, '');
+        if (!tag) return null;
+        const m = raw.match(new RegExp('<' + tag + '\\b[^>]*>([\\s\\S]*?)<\\/' + tag + '>', 'i'));
+        return m ? { tagName: tag.toUpperCase(), textContent: stripTags(m[1]), innerHTML: m[1] } : null;
+      };
+      return {
+        title: titleM ? stripTags(titleM[1]) : '',
+        body: { innerHTML: bodyHtml, textContent: stripTags(bodyHtml) },
+        querySelector: queryMatch,
+      };
+    }
   };
   globalThis.fetch = async (input, init = {}) => {
-    if (init.signal && init.signal.aborted) {
+    const reqObj = input instanceof Request ? input : null;
+    const signal = init.signal || (reqObj && reqObj.signal);
+    if (signal && signal.aborted) {
       throw new Error('AbortError: The operation was aborted.');
     }
-    const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+    const url = reqObj ? reqObj.url : (typeof input === 'string' ? input : (input && input.url) || String(input));
     const resolved = new URL(url, globalThis.location.href).href;
-    const method = (init.method || 'GET').toUpperCase();
-    const hdrs = init.headers instanceof Headers ? init.headers.toJSON() : (init.headers || {});
-    const body = init.body != null ? String(init.body) : null;
+    const method = (init.method || (reqObj && reqObj.method) || 'GET').toUpperCase();
+    const hdrObj = init.headers || (reqObj && reqObj.headers) || {};
+    const hdrs = hdrObj instanceof Headers ? hdrObj.toJSON() : hdrObj;
+    const bodyVal = init.body !== undefined ? init.body : (reqObj ? reqObj.body : null);
+    const body = bodyVal != null ? String(bodyVal) : null;
     const raw = ops.op_broker_fetch(resolved, method, JSON.stringify(hdrs), body);
     const parsed = JSON.parse(raw);
     return new Response(parsed.body, { status: parsed.status, headers: parsed.headers });

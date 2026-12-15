@@ -21,7 +21,7 @@ pub fn handle_mcp_request(server: &CdpServer, req: &Value) -> Value {
             "id": id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "hostnavik-mcp", "version": "0.6.0" },
+                "serverInfo": { "name": "hostnavik-mcp", "version": "0.7.0" },
                 "capabilities": { "tools": {} }
             }
         }),
@@ -198,6 +198,11 @@ pub fn handle_mcp_request(server: &CdpServer, req: &Value) -> Value {
                     Ok(r.get("result").cloned().unwrap_or(json!({})))
                 }
                 "policy_status" => Ok(json!({
+                    "version": "0.7.0",
+                    "recycled_workers": server.recycled_worker_count(),
+                    "user_data_dir": server.config.user_data_dir.as_ref().map(|p| p.display().to_string()),
+                    "worker_max_rss_mb": server.config.worker_max_rss_mb,
+                    "worker_max_evals": server.config.worker_max_evals,
                     "lane": format!("{:?}", server.config.lane_policy.lane),
                     "strict_sandbox": server.config.strict_sandbox,
                     "require_landlock": server.config.require_landlock,
@@ -261,7 +266,7 @@ pub async fn run_mcp_http(server: Arc<CdpServer>, listener: TcpListener) -> io::
             }
             let raw = String::from_utf8_lossy(&buf[..n]);
             let (status, body_str) = if raw.starts_with("GET /health") {
-                ("200 OK", json!({ "status": "ok", "server": "hostnavik-mcp", "version": "0.6.0" }).to_string())
+                ("200 OK", json!({ "status": "ok", "server": "hostnavik-mcp", "version": "0.7.0" }).to_string())
             } else {
                 let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("").trim();
                 match serde_json::from_str::<Value>(body_part) {
