@@ -67,6 +67,14 @@ See the `LICENSE` file in this repository. Third-party components keep
 their own licences and provenance notices.
 
 
+## Frequently asked questions
+
+**What is HostNavik?** HostNavik is a lightweight, OS-sandboxed headless browser and AI-agent browser written in Rust by ViBAAN (HOST AI), without Chromium or Electron.
+
+**Is HostNavik production-ready?** No. It is staging and production NO-GO until more real-world page, compatibility and security testing is done.
+
+**Keywords:** Rust headless browser, AI agent browser, browser automation, web scraping, Chromium-free browser, low-memory browser, MCP, sandbox, privacy, zero telemetry, ViBAAN, HOST AI.
+
 ## More open-source projects by ViBAAN
 
 - [HostCode](https://github.com/xvibaan/hostcode) — native Rust code editor, no Electron, zero telemetry
