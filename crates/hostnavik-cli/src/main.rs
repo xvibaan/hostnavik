@@ -118,7 +118,7 @@ fn main() {
         .find(|(_, a)| {
             matches!(
                 a.as_str(),
-                "fetch" | "scrape" | "serve" | "mcp" | "bench" | "doctor" | "wpt" | "sweep" | "--version" | "version"
+                "fetch" | "scrape" | "serve" | "mcp" | "bench" | "doctor" | "wpt" | "sweep" | "update" | "--version" | "version"
             )
         })
         .map(|(i, _)| i)
@@ -132,6 +132,144 @@ fn main() {
     match sub {
         "--version" | "version" => {
             println!("HostNavik/1.0.0");
+        }
+        "update" => {
+            let manifest_url = flag_value(rest, "--manifest-url").unwrap_or_else(|| {
+                "https://github.com/xvibaan/hostnavik/releases/latest/download/update-manifest.json"
+                    .to_string()
+            });
+            let apply = rest.iter().any(|a| a == "--apply");
+            let allow_test_http = rest.iter().any(|a| a == "--allow-local");
+            if !allow_test_http && !manifest_url.starts_with("https://") {
+                eprintln!("update error: manifest URL must use https://");
+                std::process::exit(1);
+            }
+            let client = match hostnavik_core::fetch::FetchClient::new(
+                hostnavik_core::fetch::ClientConfig {
+                    policy: cfg.net_policy.clone(),
+                    proxy_url: cfg.proxy_url.clone(),
+                    ..Default::default()
+                },
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("update error: client init failed: {:?}", e.kind);
+                    std::process::exit(1);
+                }
+            };
+            let resp = match client.fetch(
+                &manifest_url,
+                hostnavik_core::fetch::Request::get(),
+            ) {
+                Ok(r) if (200..300).contains(&r.status) => r,
+                Ok(r) => {
+                    eprintln!("update error: manifest HTTP status {}", r.status);
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("update error: manifest fetch failed: {:?}", e.kind);
+                    std::process::exit(1);
+                }
+            };
+            let manifest: hostnavik_core::updater::UpdateManifest =
+                match serde_json::from_slice(&resp.body) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("update error: invalid manifest JSON: {e}");
+                        std::process::exit(1);
+                    }
+                };
+            let target = hostnavik_core::updater::current_target_triple();
+            match hostnavik_core::updater::evaluate_manifest(
+                &manifest,
+                env!("CARGO_PKG_VERSION"),
+                target,
+                allow_test_http,
+            ) {
+                Ok(hostnavik_core::updater::UpdateCheckOutcome::UpToDate { current, latest }) => {
+                    println!(
+                        "{}",
+                        json!({
+                            "status": "up_to_date",
+                            "current": current.to_string(),
+                            "latest": latest.to_string(),
+                            "target": target
+                        })
+                    );
+                }
+                Ok(hostnavik_core::updater::UpdateCheckOutcome::UpdateAvailable {
+                    current,
+                    latest,
+                    artifact,
+                }) => {
+                    if !apply {
+                        println!(
+                            "{}",
+                            json!({
+                                "status": "update_available",
+                                "current": current.to_string(),
+                                "latest": latest.to_string(),
+                                "target": target,
+                                "artifact_url": artifact.url,
+                                "sha256": artifact.sha256,
+                                "size_bytes": artifact.size_bytes,
+                                "authenticode_signed": artifact.authenticode_signed
+                            })
+                        );
+                    } else {
+                        let bin_resp = match client.fetch(
+                            &artifact.url,
+                            hostnavik_core::fetch::Request::get(),
+                        ) {
+                            Ok(r) if (200..300).contains(&r.status) => r,
+                            Ok(r) => {
+                                eprintln!("update error: artifact HTTP status {}", r.status);
+                                std::process::exit(1);
+                            }
+                            Err(e) => {
+                                eprintln!("update error: artifact download failed: {:?}", e.kind);
+                                std::process::exit(1);
+                            }
+                        };
+                        if let Err(e) = hostnavik_core::updater::verify_artifact_bytes(
+                            &bin_resp.body,
+                            &artifact.sha256,
+                            artifact.size_bytes,
+                        ) {
+                            eprintln!("update error: {e}");
+                            std::process::exit(1);
+                        }
+                        let exe = match env::current_exe() {
+                            Ok(p) => p,
+                            Err(e) => {
+                                eprintln!("update error: cannot locate current_exe: {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        match hostnavik_core::updater::apply_staged_update(&exe, &bin_resp.body) {
+                            Ok(backup) => {
+                                println!(
+                                    "{}",
+                                    json!({
+                                        "status": "updated",
+                                        "from": current.to_string(),
+                                        "to": latest.to_string(),
+                                        "backup": backup.to_string_lossy()
+                                    })
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("update error: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("update error: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         "wpt" => {
             let report = wpt::run_wpt_suite(cfg);
@@ -291,7 +429,7 @@ fn main() {
                     "landlock_abi_version": landlock_abi,
                     "seccomp_rlimit_supported": cfg!(target_os = "linux"),
                     "mcp_tools_count": 20,
-                    "features": ["single-binary", "landlock+seccomp+rlimit", "aead-encrypted-profiles", "per-target-proxy", "socks5-rfc1929", "shadow-dom", "custom-elements", "crypto-subtle-sha256", "sse-eventsource", "har-1.2","wpt-runner","reliability-sweep"]
+                    "features": ["single-binary", "landlock+seccomp+rlimit", "aead-encrypted-profiles", "per-target-proxy", "socks5-rfc1929", "shadow-dom", "custom-elements", "crypto-subtle-sha256", "sse-eventsource", "har-1.2","wpt-runner","reliability-sweep","per-tab-rss-watchdog","fail-closed-permissions","download-policy-guard","encrypted-password-vault","mv3-extension-guard","a11y-audit","cert-inspector","https-auto-updater","servo-adapter-feature-gated"]
                 })
             );
         }
