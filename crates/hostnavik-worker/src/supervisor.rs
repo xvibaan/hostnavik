@@ -57,7 +57,7 @@ impl Default for SupervisorConfig {
             proxy_url: None,
             user_data_dir: None,
             profile_key: None,
-            worker_max_rss_mb: None,
+            worker_max_rss_mb: Some(256),
             worker_max_evals: None,
             worker_idle_ttl_secs: None,
         }
@@ -166,16 +166,28 @@ impl WorkerSupervisor {
             .take()
             .ok_or("worker stdout unavailable")?;
 
-        // Watchdog thread that hard-kills the worker process group on deadline
+        // Watchdog thread that hard-kills the worker process group on deadline OR per-page RSS breach
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let killed_by_watchdog = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let killed_by_rss_kb = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let wd_fin = Arc::clone(&finished);
         let wd_killed = Arc::clone(&killed_by_watchdog);
+        let wd_rss = Arc::clone(&killed_by_rss_kb);
         let deadline = self.config.hard_deadline;
+        let max_rss_kb = self.config.worker_max_rss_mb.filter(|&m| m > 0).map(|m| m.saturating_mul(1024));
 
         let wd = std::thread::spawn(move || {
             let start = Instant::now();
             while !wd_fin.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(cap_kb) = max_rss_kb {
+                    if let Some(rss_kb) = read_process_rss_kb(pid) {
+                        if rss_kb >= cap_kb {
+                            wd_rss.store(rss_kb, std::sync::atomic::Ordering::SeqCst);
+                            kill_process_group(pid);
+                            return;
+                        }
+                    }
+                }
                 if start.elapsed() >= deadline {
                     wd_killed.store(true, std::sync::atomic::Ordering::SeqCst);
                     kill_process_group(pid);
@@ -271,6 +283,14 @@ impl WorkerSupervisor {
         kill_and_reap(&mut child, pid, &finished);
         let _ = wd.join();
 
+        let breached_rss = killed_by_rss_kb.load(std::sync::atomic::Ordering::SeqCst);
+        if breached_rss > 0 {
+            return Err(format!(
+                "worker process-group killed: RSS {} MiB exceeded per-page limit {} MiB",
+                breached_rss / 1024,
+                self.config.worker_max_rss_mb.unwrap_or(0)
+            ));
+        }
         if killed_by_watchdog.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(format!(
                 "worker process-group killed after {} ms hard deadline",
@@ -381,6 +401,18 @@ fn kill_and_reap(child: &mut Child, pid: u32, finished: &std::sync::atomic::Atom
     finished.store(true, std::sync::atomic::Ordering::SeqCst);
     kill_process_group(pid);
     let _ = child.wait();
+}
+
+/// Read resident set size (VmRSS) in KiB for any Linux PID from `/proc/<pid>/status`.
+pub fn read_process_rss_kb(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 /// Multi-worker parallel execution pool: spawns independent `hostnavik-worker`
@@ -578,14 +610,19 @@ impl PersistentWorker {
 
     /// Current resident memory of this worker process in KiB (Linux `/proc/<pid>/status`).
     pub fn rss_kb(&self) -> Option<u64> {
-        let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid)).ok()?;
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                let num = rest.split_whitespace().next()?;
-                return num.parse::<u64>().ok();
-            }
-        }
-        None
+        read_process_rss_kb(self.pid)
+    }
+
+    /// Returns true if the worker OS process is still running.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Immediately SIGKILL this tab's worker process group and reap it.
+    pub fn force_kill(&mut self) {
+        kill_process_group(self.pid);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// Returns `Some(reason)` if this worker exceeded `--worker-max-rss` or `--worker-max-connections`/`evals`.
@@ -627,32 +664,78 @@ impl PersistentWorker {
         if frame.len() > MAX_IPC_FRAME_BYTES {
             return Err("Eval frame exceeds MAX_IPC_FRAME_BYTES".into());
         }
-        self.stdin
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let killed_by_deadline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let killed_by_rss_kb = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let wd_fin = Arc::clone(&finished);
+        let wd_dead = Arc::clone(&killed_by_deadline);
+        let wd_rss = Arc::clone(&killed_by_rss_kb);
+        let pid = self.pid;
+        let deadline = self.supervisor.config.hard_deadline;
+        let max_rss_kb = self
+            .supervisor
+            .config
+            .worker_max_rss_mb
+            .filter(|&m| m > 0)
+            .map(|m| m.saturating_mul(1024));
+
+        let wd = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !wd_fin.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(cap_kb) = max_rss_kb {
+                    if let Some(rss_kb) = read_process_rss_kb(pid) {
+                        if rss_kb >= cap_kb {
+                            wd_rss.store(rss_kb, std::sync::atomic::Ordering::SeqCst);
+                            kill_process_group(pid);
+                            return;
+                        }
+                    }
+                }
+                if start.elapsed() >= deadline {
+                    wd_dead.store(true, std::sync::atomic::Ordering::SeqCst);
+                    kill_process_group(pid);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let write_res = self
+            .stdin
             .write_all(frame.as_bytes())
             .and_then(|_| self.stdin.write_all(b"\n"))
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("failed writing Eval: {e}"))?;
+            .and_then(|_| self.stdin.flush());
+        if let Err(e) = write_res {
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = wd.join();
+            return Err(format!("failed writing Eval: {e}"));
+        }
 
         let mut line = String::new();
-        loop {
+        let outcome: Result<EvalSnapshot, String> = loop {
             line.clear();
             match self.reader.read_line(&mut line) {
-                Ok(0) => return Err("persistent worker exited during Eval".into()),
+                Ok(0) => break Err("persistent worker exited during Eval".into()),
                 Ok(n) if n > MAX_IPC_FRAME_BYTES => {
-                    return Err("worker IPC output exceeded cap".into());
+                    break Err("worker IPC output exceeded cap".into());
                 }
                 Ok(_) => {
-                    let msg: WorkerToBroker = serde_json::from_str(line.trim())
-                        .map_err(|_| "malformed worker IPC JSON".to_string())?;
+                    let msg: WorkerToBroker = match serde_json::from_str(line.trim()) {
+                        Ok(m) => m,
+                        Err(_) => break Err("malformed worker IPC JSON".to_string()),
+                    };
                     match msg {
                         WorkerToBroker::FetchRequest { id, url, method, headers, body } => {
                             let reply = self.supervisor.handle_broker_fetch(id, &url, &method, headers, body);
                             let encoded = serde_json::to_string(&reply).unwrap_or_default();
-                            self.stdin
+                            if let Err(e) = self
+                                .stdin
                                 .write_all(encoded.as_bytes())
                                 .and_then(|_| self.stdin.write_all(b"\n"))
                                 .and_then(|_| self.stdin.flush())
-                                .map_err(|e| format!("failed writing FetchResponse: {e}"))?;
+                            {
+                                break Err(format!("failed writing FetchResponse: {e}"));
+                            }
                         }
                         WorkerToBroker::EvalResult {
                             id,
@@ -664,25 +747,45 @@ impl PersistentWorker {
                             html_snapshot,
                         } if id == eid => {
                             if ok {
-                                return Ok(EvalSnapshot {
+                                break Ok(EvalSnapshot {
                                     value,
                                     title,
                                     body_text,
                                     html_snapshot,
                                 });
                             } else {
-                                return Err(error.unwrap_or_else(|| "JS evaluation error".into()));
+                                break Err(error.unwrap_or_else(|| "JS evaluation error".into()));
                             }
                         }
                         WorkerToBroker::Fatal { error } => {
-                            return Err(format!("worker fatal: {error}"));
+                            break Err(format!("worker fatal: {error}"));
                         }
                         _ => {}
                     }
                 }
-                Err(e) => return Err(format!("worker IPC read error: {e}")),
+                Err(e) => break Err(format!("worker IPC read error: {e}")),
             }
+        };
+
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = wd.join();
+        let breached_rss = killed_by_rss_kb.load(std::sync::atomic::Ordering::SeqCst);
+        if breached_rss > 0 {
+            let _ = self.child.wait();
+            return Err(format!(
+                "worker process-group killed: RSS {} MiB exceeded per-page limit {} MiB",
+                breached_rss / 1024,
+                self.supervisor.config.worker_max_rss_mb.unwrap_or(0)
+            ));
         }
+        if killed_by_deadline.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.child.wait();
+            return Err(format!(
+                "worker process-group killed after {} ms hard deadline during Eval",
+                deadline.as_millis()
+            ));
+        }
+        outcome
     }
 }
 

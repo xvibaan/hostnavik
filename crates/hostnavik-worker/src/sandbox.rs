@@ -215,11 +215,101 @@ fn read_rlimits() -> RlimitSnapshot {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub fn apply_worker_sandbox(opts: SandboxOptions) -> Result<SandboxReport, String> {
+    // Pure-Rust Win32 Job Object confinement: enforces per-process memory cap and
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0 orphan workers if broker exits).
+    type Handle = *mut std::ffi::c_void;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_op: u64, write_op: u64, other_op: u64,
+        read_bytes: u64, write_bytes: u64, other_bytes: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const std::ffi::c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: u32, info: *const std::ffi::c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn GetCurrentProcess() -> Handle;
+    }
+
+    let mut report = SandboxReport {
+        landlock_abi: -1,
+        landlock_status: "windows-job-object".into(),
+        ..Default::default()
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            if opts.strict {
+                return Err("windows sandbox fail-closed: CreateJobObjectW failed".into());
+            }
+            report.warnings.push("CreateJobObjectW failed".into());
+            return Ok(report);
+        }
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.basic_limit_information.active_process_limit = 1;
+        info.process_memory_limit = (opts.data_limit_mb.max(64) as usize).saturating_mul(1024 * 1024);
+
+        let ok_set = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+        ) != 0;
+        let ok_assign = AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+        if ok_set && ok_assign {
+            report.pdeathsig = true;
+            report.rlimits = true;
+            report.rlimit_values.data_cur_bytes = info.process_memory_limit as u64;
+            report.rlimit_values.data_max_bytes = info.process_memory_limit as u64;
+        } else if opts.strict {
+            return Err("windows sandbox fail-closed: Job Object limit/assign failed".into());
+        } else {
+            report.warnings.push("windows Job Object assignment incomplete".into());
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn apply_worker_sandbox(_opts: SandboxOptions) -> Result<SandboxReport, String> {
     Ok(SandboxReport {
         landlock_abi: -1,
-        landlock_status: "non-linux host".into(),
+        landlock_status: "non-linux-non-windows host".into(),
         warnings: vec!["non-linux host: OS namespace/seccomp skipped".into()],
         ..Default::default()
     })
