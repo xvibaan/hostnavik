@@ -16,7 +16,9 @@ use futures_util::{SinkExt, StreamExt};
 use hostnavik_core::fetch::{ClientConfig, FetchClient, Request as FetchReq};
 use hostnavik_dom::{dom_mut, parse_html};
 use hostnavik_render::{layout_document, layout_document_with_sheets, render_to_pdf, render_to_png};
-use hostnavik_worker::{IframeSeed, PersistentWorker, SupervisorConfig, WorkerRequest, WorkerSupervisor};
+use hostnavik_worker::{
+    BrowserEngine, IframeSeed, PersistentWorker, SupervisorConfig, WorkerRequest, WorkerSupervisor,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -86,6 +88,8 @@ pub struct CdpSessionState {
     pub external_css: Vec<String>,
     pub har_recording: bool,
     pub har_entries: Vec<HarEntry>,
+    pub permissions: hostnavik_core::PermissionPolicy,
+    pub settings: hostnavik_core::browser_data::BrowserSettings,
 }
 
 impl Default for CdpSessionState {
@@ -133,6 +137,8 @@ impl Default for CdpSessionState {
             external_css: Vec::new(),
             har_recording: false,
             har_entries: Vec::new(),
+            permissions: hostnavik_core::PermissionPolicy::new(),
+            settings: hostnavik_core::browser_data::BrowserSettings::default(),
         }
     }
 }
@@ -200,6 +206,7 @@ pub struct CdpServer {
     pub extra_targets: Arc<Mutex<HashMap<String, Arc<CdpServer>>>>,
     pub next_target_seq: Arc<Mutex<u64>>,
     pub recycled_workers: Arc<std::sync::atomic::AtomicU64>,
+    pub crashed_workers: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CdpServer {
@@ -247,6 +254,7 @@ impl CdpServer {
             extra_targets: Arc::new(Mutex::new(HashMap::new())),
             next_target_seq: Arc::new(Mutex::new(2)),
             recycled_workers: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            crashed_workers: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -319,6 +327,11 @@ impl CdpServer {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn crashed_worker_count(&self) -> u64 {
+        self.crashed_workers
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Proactively reaps any idle worker that exceeded `worker_idle_ttl_secs`.
     pub fn reap_idle_workers(&self) -> u64 {
         let mut reaped = 0u64;
@@ -377,6 +390,7 @@ impl CdpServer {
             "worker_rss_kb": self.worker_rss_kb(),
             "worker_eval_count": self.worker_eval_count(),
             "recycled_workers": self.recycled_worker_count(),
+            "crashed_workers": self.crashed_worker_count(),
             "encrypted_profile": self.config.profile_key.is_some(),
             "worker_idle_ttl_secs": self.config.worker_idle_ttl_secs,
             "worker_max_rss_mb": self.config.worker_max_rss_mb,
@@ -1409,9 +1423,127 @@ impl CdpServer {
                     return Err((-32602, format!("invalid download behavior: {behavior}")));
                 }
                 let mut st = self.state.lock().unwrap();
+                if let Some(raw_path) = params.get("downloadPath").and_then(|v| v.as_str()) {
+                    let valid_dir = st
+                        .permissions
+                        .downloads
+                        .validate_download_dir(raw_path)
+                        .map_err(|e| (-32602, e))?;
+                    st.download_path = Some(valid_dir.to_string_lossy().into_owned());
+                } else {
+                    st.download_path = None;
+                }
                 st.download_behavior = behavior.to_string();
-                st.download_path = params.get("downloadPath").and_then(|v| v.as_str()).map(str::to_string);
+                st.permissions.downloads.enabled = matches!(behavior, "allow" | "allowAndName");
                 Ok(json!({}))
+            }
+            "Browser.grantPermissions" => {
+                let origin = params
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "origin is required".to_string()))?;
+                let perms = params
+                    .get("permissions")
+                    .and_then(|v| v.as_array())
+                    .ok_or((-32602, "permissions array is required".to_string()))?;
+                let mut st = self.state.lock().unwrap();
+                for p in perms {
+                    let name = p.as_str().unwrap_or("");
+                    let kind = hostnavik_core::PermissionKind::from_cdp_name(name)
+                        .ok_or((-32602, format!("unsupported permission: {name}")))?;
+                    st.permissions
+                        .set_permission(origin, kind, hostnavik_core::PermissionDecision::Allow);
+                }
+                Ok(json!({}))
+            }
+            "Browser.resetPermissions" => {
+                let mut st = self.state.lock().unwrap();
+                st.permissions.reset_all();
+                st.permissions.downloads.enabled = false;
+                Ok(json!({}))
+            }
+            "HostNavik.findInPage" => {
+                let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let case_sensitive = params
+                    .get("caseSensitive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let active_index = params
+                    .get("activeIndex")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let st = self.state.lock().unwrap();
+                let res = hostnavik_core::browser_data::find_in_page(
+                    &st.body_text,
+                    query,
+                    case_sensitive,
+                    active_index,
+                    200,
+                );
+                Ok(serde_json::to_value(&res).unwrap_or_else(|_| json!({})))
+            }
+            "HostNavik.getA11yReport" => {
+                let html = self.state.lock().unwrap().html.clone();
+                let doc = hostnavik_dom::parse_html(&html);
+                let rep = hostnavik_dom::a11y::build_a11y_report(&doc, 256);
+                Ok(serde_json::to_value(&rep).unwrap_or_else(|_| json!({})))
+            }
+            "HostNavik.getPermissionGrants" => {
+                let st = self.state.lock().unwrap();
+                let grants: Vec<Value> = st
+                    .permissions
+                    .list_grants()
+                    .into_iter()
+                    .map(|(origin, kind, decision)| {
+                        json!({
+                            "origin": origin,
+                            "permission": kind.web_name(),
+                            "decision": decision
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "grants": grants, "downloadsEnabled": st.permissions.downloads.enabled }))
+            }
+            "HostNavik.getSettings" => {
+                let st = self.state.lock().unwrap();
+                Ok(serde_json::to_value(&st.settings).unwrap_or_else(|_| json!({})))
+            }
+            "HostNavik.setSettings" => {
+                let mut st = self.state.lock().unwrap();
+                if let Some(zoom) = params.get("defaultZoomPercent").and_then(|v| v.as_u64()) {
+                    st.settings.set_default_zoom(zoom as u16);
+                }
+                if let Some(scheme) = params.get("colorScheme").and_then(|v| v.as_str()) {
+                    st.settings.color_scheme = match scheme.to_ascii_lowercase().as_str() {
+                        "dark" => hostnavik_core::browser_data::ColorScheme::Dark,
+                        "light" => hostnavik_core::browser_data::ColorScheme::Light,
+                        _ => hostnavik_core::browser_data::ColorScheme::System,
+                    };
+                }
+                st.settings.validate().map_err(|e| (-32602, e))?;
+                Ok(serde_json::to_value(&st.settings).unwrap_or_else(|_| json!({})))
+            }
+            "HostNavik.getEngineCapabilities" => {
+                let v8_caps = hostnavik_worker::V8WorkerEngine::new(self.config.clone()).capabilities();
+                let servo_linked = hostnavik_worker::ServoEngine::new().is_ok();
+                Ok(json!({
+                    "activeEngine": v8_caps,
+                    "servoLinked": servo_linked
+                }))
+            }
+            "HostNavik.checkDownload" => {
+                let filename = params.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+                let size_bytes = params.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let st = self.state.lock().unwrap();
+                let dir = st
+                    .download_path
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join("hostnavik-downloads"));
+                match st.permissions.downloads.validate_download(filename, size_bytes, &dir) {
+                    Ok(path) => Ok(json!({ "allowed": true, "path": path.to_string_lossy() })),
+                    Err(reason) => Err((-32000, reason)),
+                }
             }
             "Target.getTargetInfo" => {
                 let st = self.state.lock().unwrap();
@@ -2100,7 +2232,25 @@ impl CdpServer {
             *w_guard = Some(pw);
         }
         let pw = w_guard.as_mut().unwrap();
-        let snap = pw.eval(expr)?;
+        let snap = match pw.eval(expr) {
+            Ok(s) => s,
+            Err(e) => {
+                let died = !pw.is_alive()
+                    || e.contains("worker process-group killed")
+                    || e.contains("persistent worker exited")
+                    || e.contains("worker IPC")
+                    || e.contains("failed writing Eval")
+                    || e.contains("worker fatal");
+                if died {
+                    *w_guard = None;
+                    self.crashed_workers
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.recycled_workers
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Err(e);
+            }
+        };
         let need_recycle = pw.should_recycle().is_some();
         let sync_ls = need_recycle
             || (self.config.user_data_dir.is_some() && expr.contains("localStorage"));
