@@ -1,6 +1,7 @@
 //! HostNavik index-arena HTML5 DOM (`html5ever`), CSS cascade, DOM mutations,
 //! and LLM-ready Markdown extraction.
 
+pub mod a11y;
 use std::borrow::Cow;
 use std::cell::RefCell;
 
