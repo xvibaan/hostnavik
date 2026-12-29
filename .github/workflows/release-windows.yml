@@ -1,0 +1,100 @@
+name: Release Windows (Signed)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-sign-release-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit & hardening tests (core + dom)
+        shell: pwsh
+        run: |
+          cargo test -p hostnavik-core -p hostnavik-dom --release
+
+      - name: Build Windows release binary (x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc --bin hostnavik
+          mkdir dist -Force
+          Copy-Item target\x86_64-pc-windows-msvc\release\hostnavik.exe dist\hostnavik-windows-x86_64.exe
+
+      - name: Authenticode Sign Binary (when WINDOWS_CERT_PFX_B64 secret is configured)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $signed = $false
+          if ($env:WINDOWS_CERT_PFX_B64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfxPath = "$env:RUNNER_TEMP\hostnavik-codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw "signtool.exe not found on runner" }
+            & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 dist\hostnavik-windows-x86_64.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit $LASTEXITCODE" }
+            & $signtool.FullName verify /pa /v dist\hostnavik-windows-x86_64.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit $LASTEXITCODE" }
+            Remove-Item $pfxPath -Force
+            $signed = $true
+          } else {
+            Write-Host "::warning::WINDOWS_CERT_PFX_B64 not set; release artifact is UNSIGNED."
+          }
+          "AUTHENTICODE_SIGNED=$signed" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Generate SHA256SUMS.txt and update-manifest.json
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          $file = "dist\hostnavik-windows-x86_64.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+          $size = (Get-Item $file).Length
+          "$hash  hostnavik-windows-x86_64.exe" | Out-File -Encoding ascii dist\SHA256SUMS.txt
+          $isSigned = ($env:AUTHENTICODE_SIGNED -eq "True")
+          $manifest = @{
+            version = $ver
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes = "HostNavik Windows release $tag"
+            artifacts = @(
+              @{
+                target = "x86_64-pc-windows-msvc"
+                url = "https://github.com/${{ github.repository }}/releases/download/$tag/hostnavik-windows-x86_64.exe"
+                sha256 = $hash
+                size_bytes = $size
+                authenticode_signed = $isSigned
+              }
+            )
+          } | ConvertTo-Json -Depth 5
+          $manifest | Out-File -Encoding utf8 dist\update-manifest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/hostnavik-windows-x86_64.exe
+            dist/SHA256SUMS.txt
+            dist/update-manifest.json
