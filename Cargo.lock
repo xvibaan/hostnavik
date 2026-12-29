@@ -919,6 +919,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde",
+ "serde_json",
  "webpki-roots 0.26.11",
 ]
 
@@ -929,6 +930,7 @@ dependencies = [
  "cssparser",
  "html5ever",
  "markup5ever",
+ "serde",
  "serde_json",
 ]
 
