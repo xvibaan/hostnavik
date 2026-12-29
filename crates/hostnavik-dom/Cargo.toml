@@ -9,4 +9,5 @@ description = "HostNavik HTML5 arena DOM, mutations, CSS cascade & computed styl
 html5ever.workspace = true
 markup5ever.workspace = true
 cssparser.workspace = true
+serde.workspace = true
 serde_json.workspace = true
