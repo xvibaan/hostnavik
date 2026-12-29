@@ -2,6 +2,7 @@
 //!
 //! - Certificate verification HAMESHA on hai. "Insecure skip verify" wala
 //!   koi option is code me hai hi nahi — galti se on ho hi nahi sakta.
+//! - Protocol versions strictly pinned to TLS 1.3 and TLS 1.2 only (no TLS 1.0/1.1).
 //! - Roots: Mozilla root store (webpki-roots). Extra root sirf explicit
 //!   config se jud sakta hai (enterprise CA / local test CA), default khaali.
 //! - SNI + hostname verification asli hostname par hota hai, jabki TCP
@@ -36,7 +37,7 @@ impl TlsConnector {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|e| NetError::new(ErrorKind::Tls, e.to_string()))?
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -74,5 +75,38 @@ impl TlsConnector {
             }
         }
         Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_malformed_extra_root_ca_fail_closed() {
+        let res = TlsConnector::new(&[vec![0xDE, 0xAD, 0xBE, 0xEF]]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn rejects_plain_tcp_server_on_tls_handshake() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\nplain");
+            }
+        });
+
+        let sock = TcpStream::connect(addr).unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+        let tls = TlsConnector::new(&[]).unwrap();
+        let res = tls.wrap(sock, "example.com");
+        assert!(res.is_err(), "TLS handshake must fail closed against non-TLS peer");
     }
 }
