@@ -1,0 +1,23 @@
+[package]
+name = "hostnavik-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hostnavik-core = { path = "../crates/hostnavik-core" }
+hostnavik-dom = { path = "../crates/hostnavik-dom" }
+
+[[bin]]
+name = "fuzz_core"
+path = "fuzz_targets/fuzz_core.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_dom"
+path = "fuzz_targets/fuzz_dom.rs"
+doc = false
